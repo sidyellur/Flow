@@ -150,6 +150,8 @@ pub struct Policy {
 pub struct Member {
     pub name: String,
     pub role: String,
+    /// Defaults to agent at creation. Rotation preserves the original type.
+    pub actor_type: Option<String>,
     pub token: String,
 }
 

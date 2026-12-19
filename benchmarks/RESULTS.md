@@ -53,6 +53,8 @@ Here all agents submit at once. Flow serializes integration on a PostgreSQL row 
 
 Each race again produced exactly 90 integrations and ten intended conflicts. These results measure the impact of the coordination strategy. They cannot be generalized to a Git service that already queues merges.
 
+We repeated the simultaneous Flow workload after adding named human credentials and a [lost-response check](results/flow-replays.json). The two later rounds took 1.932 and 2.156 seconds. Each still had 90 integrations and ten conflicts. Replaying all 180 accepted submissions after the timed phases returned the original results and left both branch heads unchanged. This separate verification pass used the same server data after additional workloads. It had no paired Git run.
+
 ## Before and after
 
 The [earlier build](results/before/) was slower than both queued Git drivers in the initial 100-agent comparison. Flow took 2.110 and 2.318 seconds, Git worktrees 1.771 and 2.013 seconds, and Git bare 1.704 and 2.083 seconds. We then added support for directly reusing disjoint subtrees and reduced database round trips. The new initial Flow rounds took 1.855 and 1.813 seconds. Submission alone went from 1.513 / 1.539 seconds to 0.925 / 0.943 seconds. That change merits more testing on shared files, because most edits here touch distinct top-level directories.

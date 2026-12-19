@@ -109,6 +109,9 @@ def run_round(client, base, expected, bodies, paths, number, args):
             assert path == path_for(0, args.agents), f"unexpected conflict on {path}"
     integrated = sum(success for success, _ in outcomes)
     assert integrated == args.agents - args.collisions
+    if args.system == "flow":
+        traffic["verified_replays"] = client.verify_replays(target, published)
+        assert traffic["verified_replays"] == integrated
     assert client.tree(published) == submitted, "wrong integrated tree"
     assert client.tree(base) == expected, "historical revision changed"
     elapsed = opening["elapsed_s"] + saving["elapsed_s"] + submitting["elapsed_s"]

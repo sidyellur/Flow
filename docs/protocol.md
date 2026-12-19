@@ -24,7 +24,9 @@ It creates a demo repository and a writer account, switches to that account, sav
 
 ## Access
 
-The server's `FLOW_TOKEN` authenticates the global human administrator `admin`. Use it to bootstrap the repository and issue a **distinct** high-entropy token per agent. Member tokens scope requests to one repository. Use 16–512 printable non-space ASCII characters. The server stores a digest of each member token.
+The server's `FLOW_TOKEN` authenticates the global human administrator `admin`. Use it to bootstrap the repository and issue a **distinct** high-entropy token per person or agent. Member tokens scope requests to one repository. Use 16–512 printable non-space ASCII characters. The server stores a digest of each member token.
+
+Set `actor_type` to `human` for a person. It defaults to `agent` on creation. Only people can receive the `admin` role. Agents can be readers or writers. This distinction is enforced on credentials. Keep all human credentials away from automation. Flow cannot tell who is physically using a token, and a human administrator can approve their own submission.
 
 | Role | Authority |
 | --- | --- |
@@ -83,8 +85,8 @@ If `stale` is true, the target moved. Ask the requester to submit the saved work
 | --- | --- | --- |
 | `GET /policy` | | `{review, blocked_paths}` |
 | `PUT /policy` | `{review, blocked_paths}` | Updated policy |
-| `POST /members` | `{name, role, token}` | `{id}` containing the member name |
-| `PUT /members/{name}` | `{name, role, token}` with matching name | Member ID after token or role change |
+| `POST /members` | `{name, role, token, actor_type?}` | `{id}` containing the member name |
+| `PUT /members/{name}` | `{name, role, token}` with matching name | Member ID after token or role change. The original actor type is permanent. |
 | `DELETE /members/{name}` | | Revoked member ID |
 | `POST /rebuild` | | `{id}` of main head |
 

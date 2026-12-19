@@ -15,6 +15,7 @@ pub struct Actor {
     pub repo: String,
     pub name: String,
     role: String,
+    actor_type: String,
 }
 impl Actor {
     pub fn write(&self) -> Result<()> {
@@ -25,7 +26,7 @@ impl Actor {
         }
     }
     pub fn admin(&self) -> Result<()> {
-        if self.role != "admin" {
+        if self.role != "admin" || self.actor_type != "human" {
             Err(Error::forbidden())
         } else {
             Ok(())
@@ -39,12 +40,8 @@ impl Actor {
             self.admin()
         }
     }
-    pub fn kind(&self) -> &'static str {
-        if self.name == "admin" {
-            "human"
-        } else {
-            "agent"
-        }
+    pub fn kind(&self) -> &str {
+        &self.actor_type
     }
 }
 
@@ -81,16 +78,23 @@ impl FromRequestParts<App> for Actor {
                 repo,
                 name: "admin".into(),
                 role: "admin".into(),
+                actor_type: "human".into(),
             });
         }
-        let (name, role) =
-            sqlx::query_as("SELECT name,role FROM members WHERE repo=$1 AND token_hash=$2")
-                .bind(&repo)
-                .bind(digest.as_bytes().as_slice())
-                .fetch_optional(&app.pool)
-                .await?
-                .ok_or_else(unauthorized)?;
-        Ok(Actor { repo, name, role })
+        let (name, role, actor_type) = sqlx::query_as(
+            "SELECT name,role,actor_type FROM members WHERE repo=$1 AND token_hash=$2",
+        )
+        .bind(&repo)
+        .bind(digest.as_bytes().as_slice())
+        .fetch_optional(&app.pool)
+        .await?
+        .ok_or_else(unauthorized)?;
+        Ok(Actor {
+            repo,
+            name,
+            role,
+            actor_type,
+        })
     }
 }
 
@@ -147,11 +151,18 @@ pub async fn add_member(
 ) -> Result<Json<Revision>> {
     a.admin()?;
     let hash = token_hash(&app, &m)?;
-    sqlx::query("INSERT INTO members(repo,name,role,token_hash) VALUES($1,$2,$3,$4)")
+    let kind = m.actor_type.as_deref().unwrap_or("agent");
+    if !matches!(kind, "human" | "agent") || (m.role == "admin" && kind != "human") {
+        return Err(Error::bad(
+            "Use actor_type human or agent. Only humans can administer a repository.",
+        ));
+    }
+    sqlx::query("INSERT INTO members(repo,name,role,token_hash,actor_type) VALUES($1,$2,$3,$4,$5)")
         .bind(a.repo)
         .bind(&m.name)
         .bind(m.role)
         .bind(hash)
+        .bind(kind)
         .execute(&app.pool)
         .await?;
     Ok(Json(Revision { id: m.name }))
@@ -167,6 +178,19 @@ pub async fn rotate(
         return Err(Error::bad("Member name mismatch"));
     }
     let hash = token_hash(&app, &m)?;
+    // Never let a rotation inherit an agent's workspaces and receipts as a human.
+    let kind: String =
+        sqlx::query_scalar("SELECT actor_type FROM members WHERE repo=$1 AND name=$2")
+            .bind(&a.repo)
+            .bind(&name)
+            .fetch_one(&app.pool)
+            .await?;
+    if m.actor_type.as_ref().is_some_and(|new| new != &kind) {
+        return Err(Error::bad("Actor type is permanent. Create a new member."));
+    }
+    if m.role == "admin" && kind != "human" {
+        return Err(Error::bad("Only humans can administer a repository."));
+    }
     sqlx::query(
         "UPDATE members SET role=$3,token_hash=$4 WHERE repo=$1 AND name=$2 RETURNING name",
     )

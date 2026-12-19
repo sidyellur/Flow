@@ -21,7 +21,7 @@ The object store never joins an uploaded repository path to its filesystem root.
 
 ## PostgreSQL records
 
-The [history migration](../migrations/0001_flow.sql) defines the authoritative records.
+The [history migration](../migrations/0001_flow.sql) defines the authoritative records. The [membership migration](../migrations/0003_member_type.sql) records whether each credential belongs to a person or an agent. Pre-migration scoped credentials retain their agent identity. A human administrator must register a new named account to grant someone approval rights.
 
 | Table | Purpose |
 | --- | --- |

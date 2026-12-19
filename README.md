@@ -12,7 +12,7 @@ A workspace points to an immutable revision. On submission, Flow checks the prop
 
 **V1 is experimental.** Try a disposable project first. Keep your current version history and independent backups until you have tested recovery and your workload. Flow uses its own protocol. It cannot open a Git repository in place or exchange commits with a Git remote.
 
-[Quickstart](#quickstart) · [Commands](#everyday-commands) · [HTTP API](docs/protocol.md) · [Benchmarks](benchmarks/README.md) · [Recovery](#back-up-and-restore)
+[Quickstart](#quickstart) · [Commands](#everyday-commands) · [HTTP API](docs/protocol.md) · [Git comparison](benchmarks/RESULTS.md) · [Recovery](#back-up-and-restore)
 
 ## Quickstart
 
@@ -98,7 +98,9 @@ Use `flow status --json` for automation or operate directly through the [HTTP AP
 python3 examples/agent.py
 ```
 
-The bootstrap token grants installation-wide administrative access. Readers can fetch revisions and files over HTTP. Opening a CLI workspace requires write access, and creating repositories or branches requires administration rights. Issue separate repository-scoped tokens to agents and give each the minimum role it needs. Restrict database and object-store access to the server. Keep credentials out of source, logs, and workspaces. If exposing the service beyond loopback, use a trusted TLS proxy and enforce network and request limits. The server does not execute arbitrary repository scripts.
+The bootstrap token grants installation-wide administrative access. Use it for provisioning. For daily use, issue separate [repository-scoped tokens](docs/protocol.md) to each person and agent. Register people with `actor_type` set to `human`. Readers can fetch revisions and files over HTTP. Opening a CLI workspace requires write access. Only the bootstrap administrator can create repositories. Human administrators can create branches and approve integrations in their repositories. Give agents only reader or writer credentials.
+
+Restrict database and object-store access to the server. Keep credentials out of source, logs, and workspaces. If exposing the service beyond loopback, use a trusted TLS proxy and enforce network and request limits. The server does not execute arbitrary repository scripts.
 
 ## Back up and restore
 

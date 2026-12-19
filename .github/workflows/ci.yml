@@ -57,6 +57,7 @@ jobs:
           export FLOW_TOKEN=$(sed -n 's/^FLOW_TOKEN=//p' .env)
           python3 scripts/smoke.py --record "$RUNNER_TEMP/expected.json"
           python3 examples/agent.py
+          python3 tests/source_roundtrip.py
           docker compose stop server
           scripts/backup.sh "$RUNNER_TEMP/backup"
 

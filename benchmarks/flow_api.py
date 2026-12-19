@@ -29,6 +29,7 @@ class Flow:
         self.token = os.environ["FLOW_TOKEN"]
         self.local = threading.local()
         self.lock = threading.Lock()
+        self.receipts = {}
         self.body_bytes = self.requests = 0
         self.prefix = ""
         self.initial = self.call("/repos", {"name": repo})["head"]
@@ -98,6 +99,8 @@ class Flow:
             try:
                 outcome = self.call("/submissions", req)
                 assert outcome["status"] == "integrated", outcome
+                with self.lock:
+                    self.receipts[name] = (req, outcome)
                 return True, retry
             except ApiError as err:
                 if err.status == 409 and err.details.get("code") == "conflict":
@@ -107,6 +110,16 @@ class Flow:
                     raise
                 time.sleep(min(0.001 * (retry + 1), 0.05))
         raise RuntimeError("Flow submission retry limit exceeded")
+
+    def verify_replays(self, target, published):
+        """Replay accepted requests after the head moved, like a lost response."""
+        count = 0
+        for req, original in self.receipts.values():
+            if req["target"] == target:
+                assert self.call("/submissions", req) == original
+                count += 1
+        assert self.head(target) == published
+        return count
 
     def ancestors(self, revision):
         history = self.call(f"/history?at={revision}&limit=10000")

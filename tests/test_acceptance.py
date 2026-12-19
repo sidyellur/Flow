@@ -501,6 +501,33 @@ class ApiWorkflow(unittest.TestCase):
         self.api("GET", "/branches", token=replacement, expected=[401])
         self.api("POST", "/members", member, expected=[409])
 
+    def test_scoped_human_identity_survives_rotation_and_agent_cannot_approve(self):
+        human = {"name": "jo", "role": "admin", "actor_type": "human", "token": uuid.uuid4().hex}
+        agent = {"name": "bot", "role": "writer", "token": uuid.uuid4().hex}
+        self.api("POST", "/members", human)
+        self.api("POST", "/members", dict(agent, role="admin"), expected=[400])
+        self.api("POST", "/members", agent)
+        self.api("PUT", "/members/bot", dict(agent, role="admin"), expected=[400])
+        self.api("PUT", "/members/bot", dict(agent, actor_type="human"), expected=[400])
+        self.api("PUT", "/policy", {"review": True, "blocked_paths": []}, token=human["token"])
+        new_token = uuid.uuid4().hex
+        self.api("PUT", "/members/jo", {"name": "jo", "role": "admin", "token": new_token})
+        self.api("GET", "/branches", token=human["token"], expected=[401])
+        base = self.workspace("task", token=agent["token"])
+        data = self.save_request("task", base, {"note": self.blob(b"review")})
+        saved = self.api("POST", "/changesets", data, token=agent["token"])["id"]
+        pending = self.api("POST", "/submissions", self.submission("task", saved), token=agent["token"])
+        approval = {"candidate": pending["candidate"]}
+        self.api("POST", "/approvals", approval, token=agent["token"], expected=[403])
+        self.assertEqual(self.head(), self.initial)
+        self.api("POST", "/approvals", approval, token=new_token)
+        self.assertEqual(self.head(), pending["candidate"])
+        base = self.workspace("followup", token=new_token)
+        data = self.save_request("followup", base, {"note": self.blob(b"updated")})
+        saved = self.api("POST", "/changesets", data, token=new_token)["id"]
+        commit = self.api("GET", "/changesets/" + saved)["commit"]
+        self.assertEqual((commit["author"], commit["author_type"]), ("jo", "human"))
+
     def test_review_gate_is_bound_to_exact_target_and_rechecks_constraints(self):
         token = uuid.uuid4().hex
         self.api("POST", "/members", {"name": "bob", "role": "writer", "token": token})
