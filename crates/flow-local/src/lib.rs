@@ -250,10 +250,38 @@ fn lock(meta: &Path) -> Result<File> {
     };
     file.try_lock()
         .context("another Flow operation is active. Retry when it finishes.")?;
+    // Only remove Flow-owned, uniquely named temporaries under the exclusive
+    // checkout lock. Old recovery directories may contain the only local copy.
+    for item in fs::read_dir(meta)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        if [".flow-tmp-", ".pack-"].iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        }) && item.file_type()?.is_file()
+        {
+            fs::remove_file(item.path())?;
+        }
+    }
     Ok(file)
 }
 
 impl Store {
+    /// Files staged in metadata have private, recognizable names so that
+    /// opening after a crash can remove them without touching user paths.
+    pub fn temporary(&self) -> Result<NamedTempFile> {
+        Ok(tempfile::Builder::new()
+            .prefix(".flow-tmp-")
+            .tempfile_in(&self.meta)?)
+    }
+
+    /// Publication can succeed even if the subsequent directory sync fails.
+    pub fn published_head(&self) -> Result<String> {
+        read_head(&self.meta)
+    }
+
     pub fn is_local(root: &Path) -> bool {
         ["HEAD", "operations"]
             .iter()
@@ -516,7 +544,7 @@ impl Store {
         }
         // Stage outside the shard. A terminated write never leaves a partial
         // object inside the enumerated object set.
-        let mut file = NamedTempFile::new_in(&self.meta)?;
+        let mut file = self.temporary()?;
         if bytes.len() <= 1024 * 1024 {
             // Skip streaming buffer setup for small files.
             file.write_all(&zstd::bulk::compress(bytes, 3)?)?;
@@ -812,7 +840,7 @@ impl Store {
         if path.try_exists()? || path.is_symlink() {
             regular(&path)?;
         }
-        let mut temp = NamedTempFile::new_in(&self.meta)?;
+        let mut temp = self.temporary()?;
         writeln!(temp, "{id}")?;
         if let Some(batch) = self.pending.get_mut().unwrap().as_mut() {
             batch.flush(Some(temp.as_file()))?;

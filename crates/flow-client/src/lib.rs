@@ -1,5 +1,5 @@
 //! Blocking, repository-scoped Flow HTTP client. No working directory required.
-use std::{fmt, time::Duration};
+use std::{fmt, io::Read, net::IpAddr, time::Duration};
 
 use anyhow::{ensure, Context, Result};
 pub use flow_core;
@@ -10,6 +10,9 @@ use reqwest::{
     Url,
 };
 use serde::{de::DeserializeOwned, Serialize};
+
+const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 4 * 1024 * 1024;
 
 /// Structured server errors survive conversion to `anyhow::Error` via downcast.
 #[derive(Debug)]
@@ -26,6 +29,27 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+// Never reserve based on an untrusted Content-Length. Check it early, then
+// enforce the same limit while reading, including chunked responses.
+fn body(response: Response, limit: usize) -> Result<Vec<u8>> {
+    ensure!(
+        response.content_length().is_none_or(|n| n <= limit as u64),
+        "Flow response exceeds {limit} bytes"
+    );
+    read_limited(response, limit)
+}
+
+fn read_limited(mut input: impl Read, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    input.by_ref().take(limit as u64).read_to_end(&mut bytes)?;
+    // Probe separately so a single extra byte cannot double a full buffer.
+    ensure!(
+        bytes.len() < limit || input.read(&mut [0])? == 0,
+        "Flow response exceeds {limit} bytes"
+    );
+    Ok(bytes)
+}
+
 fn send(request: RequestBuilder) -> Result<Response> {
     let response = request
         .send()
@@ -36,15 +60,28 @@ fn send(request: RequestBuilder) -> Result<Response> {
     }
     Err(ApiError {
         status: status.as_u16(),
-        detail: response
-            .json()
+        detail: serde_json::from_slice(&body(response, MAX_ERROR_BYTES)?)
             .with_context(|| format!("invalid error response ({status})"))?,
     }
     .into())
 }
 
 fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-    send(request)?.json().context("invalid response from Flow")
+    serde_json::from_slice(&body(send(request)?, MAX_JSON_BYTES)?)
+        .context("invalid response from Flow")
+}
+
+fn direct_connection(url: &Url) -> bool {
+    // A plain HTTP proxy can read bearer tokens. Always keep local traffic
+    // direct, and retain environment proxies for remote HTTPS deployments.
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    url.scheme() == "http"
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|addr| addr.to_canonical().is_loopback())
 }
 
 pub struct Repository {
@@ -67,11 +104,14 @@ impl Repository {
         );
         ensure!(!token.trim().is_empty(), "FLOW_TOKEN cannot be empty");
         ensure!(validate_name(name).is_ok(), "invalid repository name");
+        let mut http = Client::builder()
+            .redirect(Redirects::none())
+            .timeout(Duration::from_secs(180));
+        if direct_connection(&base) {
+            http = http.no_proxy();
+        }
         Ok(Self {
-            http: Client::builder()
-                .redirect(Redirects::none())
-                .timeout(Duration::from_secs(180))
-                .build()?,
+            http: http.build()?,
             base,
             token: token.into(),
             name: name.into(),
@@ -158,16 +198,14 @@ impl Repository {
     }
 
     pub fn blob(&self, hash: &str) -> Result<Vec<u8>> {
-        Ok(send(self.get(&["blobs", hash]))?.bytes()?.to_vec())
+        body(send(self.get(&["blobs", hash]))?, MAX_BLOB_BYTES)
     }
 
     pub fn file(&self, at: &str, path: &str) -> Result<Vec<u8>> {
         validate_path(path).map_err(anyhow::Error::msg)?;
         let mut parts = vec!["files"];
         parts.extend(path.split('/'));
-        Ok(send(self.get(&parts).query(&[("at", at)]))?
-            .bytes()?
-            .to_vec())
+        body(send(self.get(&parts).query(&[("at", at)]))?, MAX_BLOB_BYTES)
     }
 
     pub fn tree(&self, at: &str, path: Option<&str>) -> Result<Tree> {
@@ -272,6 +310,33 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_remote_https_can_use_environment_proxies() {
+        for url in [
+            "http://flow.example",
+            "http://127.0.0.1",
+            "https://localhost.",
+            "https://dev.localhost",
+            "https://127.0.0.2",
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+        ] {
+            assert!(direct_connection(&Url::parse(url).unwrap()), "{url}");
+        }
+        assert!(!direct_connection(
+            &Url::parse("https://flow.example").unwrap()
+        ));
+    }
+
+    #[test]
+    fn streaming_limit_accepts_exact_size_and_stops_at_one_extra_byte() {
+        assert_eq!(read_limited(&b"abc"[..], 3).unwrap(), b"abc");
+        assert_eq!(read_limited(&b"abc"[..], 4).unwrap(), b"abc");
+        let mut input = &b"abcdef"[..];
+        assert!(read_limited(&mut input, 3).is_err());
+        assert_eq!(input, b"ef");
+    }
 
     #[test]
     fn preserves_endpoint_prefix_and_encodes_file_paths() {

@@ -459,6 +459,7 @@ fn status(root: &Path, action: Request) -> Result<Status> {
 
 fn start(root: &Path) -> Result<Status> {
     let store = Store::open(root)?;
+    crate::working::resume(&store)?;
     let current = status(root, Request::Status)?;
     if current.running {
         return Ok(current);

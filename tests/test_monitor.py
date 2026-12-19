@@ -294,6 +294,29 @@ class Monitor(unittest.TestCase):
         self.assertGreater(refreshed["full_scans"], initial["full_scans"])
         self.materialize()
 
+    def test_verify_bypasses_live_worker_and_retains_pending_edits(self):
+        self.start()
+        with self.file.open("r+b") as writer, mmap.mmap(writer.fileno(), 0) as view:
+            view[:] = b"first\n"
+            self.flow("status")
+            view[:] = b"again\n"
+            self.assertEqual(self.data("status", "--verify")["local_changes"][0]["path"], "src/main")
+            self.assertIn(b"again", self.flow("diff", "--verify"))
+            self.inspect()
+            self.flow("save", "--verify", "first verified edit")
+            self.assertEqual(self.flow("show", "HEAD", "src/main"), b"again\n")
+            view[:] = b"third\n"
+            (self.root / "notes").write_text("other changes")
+            self.flow("save", "include mapped changes", "--verify")
+            self.assertEqual(self.flow("show", "HEAD", "src/main"), b"third\n")
+            self.assertEqual(self.flow("show", "HEAD", "notes"), b"other changes")
+            view[:] = b"final\n"
+            failure = self.run_cli("switch", "empty")
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn(b"--verify", failure.stderr)
+            self.flow("save", "after failed checkout")
+            self.assertEqual(self.flow("show", "HEAD", "src/main"), b"final\n")
+
     def test_bypass_for_mapped_edits_with_writer_still_open(self):
         """FLOW_NO_MONITOR=1 must read bytes for mmap writers despite stale stat data."""
         before = self.start()

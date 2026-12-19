@@ -42,7 +42,7 @@ flow export --git ../project-edited
 git -C ../project-edited log -2 --format=fuller
 ```
 
-Review `flow status` before saving. Flow uses its own ignore rules. Git's `.gitignore` does not configure Flow. Export reads saved revisions, so any edits after the last save remain local. New Flow revisions become Git commits with the recorded time in UTC. The author is also the committer. A plain name receives the fallback address `flow@localhost`.
+Review `flow status` before saving. Flow uses its own ignore rules. Git's `.gitignore` does not configure Flow. Export reads saved revisions, so any edits after the last save remain local. New Flow revisions become Git commits with the recorded time in UTC. The author is also the committer. Set `FLOW_AUTHOR` to a plain name or `Name <email>`. Flow rejects malformed identities before recording a local revision. A plain name receives the address `flow@localhost`. For older local saves with malformed angle brackets, export removes the brackets and uses that fallback address without changing the saved revision.
 
 * All named branch histories are exported. If the active workspace has advanced its target, the copy's target branch fast-forwards to that saved head. The Flow branch itself stays unchanged. If the workspace is behind its target, the copy keeps the newer target.
 * Saved workspace tips that would otherwise be unreachable get additional Git branches named `flow-workspace-N`. The command reports the mapping. Check these branches before publishing a copy because they can contain private work in progress.
@@ -52,11 +52,14 @@ Review `flow status` before saving. Flow uses its own ignore rules. Git's `.giti
 
 Flow imports commits reachable from `refs/heads/*` and opens the default branch in workspace `default`. Each supported commit retains its ordered parents, file contents, Unix executable bits, relative symlinks and original Git commit bytes. Export checks the reconstructed tree and parent IDs before reusing those bytes. This preserves original Git IDs, including different author and committer dates, time zones and signature headers. Flow does not verify signatures. Flow's own IDs differ. The CLI displays non-UTF-8 commit text with replacement characters.
 
+Flow reads parents from the contiguous block immediately after the Git tree header. A later `parent` header stays in the original commit bytes and adds no ancestry. Commits ending at the last header have an empty message. If a project was imported by Flow 0.4.0 or earlier and contains a misplaced `parent` header, back up local work and reimport the original Git repository into a new directory before merging. Upgrading the CLI leaves previously imported ancestry unchanged.
+
 A fresh Flow repository exports to SHA-1 Git. Imported Git history retains its SHA-1 or SHA-256 object format. Tags, notes, stashes, reflogs, remote-tracking refs, hooks, remotes, Git configuration and the index are outside the exchange. Git LFS pointer files remain pointers. Flow reads repository blob bytes directly. The exported Git working tree follows standard in-tree Git attributes such as line endings. No external filters or hooks are installed.
 
 ## When a transfer stops
 
 * Use a full repository with commits and a branch selected as HEAD. Empty repositories, shallow histories, submodule entries and explicit empty subdirectories are unsupported. Check every branch's history, including old revisions.
+* Git can display a historical file mode such as `100664` as `100644`. Rebuilding that tree would change its Git ID. Flow rejects the import with a `badFilemode` or `zeroPaddedFilemode` error. Check the original repository with `git fsck --strict`. If Flow 0.4.0 or earlier already imported such trees, keep the original Git repository. The older Flow copy lacks the raw modes needed to reproduce those Git IDs.
 * File paths and branch names must be UTF-8 and meet Flow's [path rules](../crates/flow-core/src/validation.rs). Names such as `.flow` and `.git` are reserved. Export also requires valid, noncolliding Git branch names. Individual blobs and raw commit payloads are limited to 128 MiB.
 * Use a case-sensitive Unix filesystem for symlinks and executable bits. Flow checks historical link graphs and rejects cycles, absolute targets and escapes from the checkout.
 * Use trusted sources and leave space for a full copy plus temporary objects. Import uses a temporary bare clone with no recursive submodule fetch. Git runs with isolated configuration, disabled credential prompts and a restricted transport. As with any repository, review code and build scripts before running them.

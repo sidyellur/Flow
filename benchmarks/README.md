@@ -53,6 +53,13 @@ done
 
 The optional `git-bare` variant measures Git with no checkout. It creates one ref per agent using `git update-ref`, reads the assigned file with `git show`, and streams each changed path via a separate `git fast-import` invocation. It uses the same publication loop and checks as the worktree driver. It helps distinguish working-copy costs from the cost of individual Git commands.
 
+To see how server submission and limited history reads scale with a longer branch, run the [history-depth benchmark](HISTORY.md). It uses one workspace and repeatedly publishes a one-file edit.
+
+```sh
+mkdir -p results
+python3 benchmarks/history.py --depths 100 1000 2000 --window 100 --limit 20 --out results/history.json
+```
+
 For capacity probes on Flow alone, run this command.
 
 ```sh

@@ -34,7 +34,7 @@ Counters last for the worker's lifetime. Failed commands, a missing reply, a byp
 
 **Use a local disk and ordinary file writes.** Linux inotify can miss writes through shared memory mappings, changes from remote clients, changes to mounts and writes made outside the local filesystem's notification mechanism. In particular, an application can change an already dirty mapped page without updating file timestamps. The worker and the ordinary timestamp index can both miss that edit.
 
-For those workloads, finish the write, stop monitoring and run Flow with `FLOW_NO_MONITOR` set. This bypasses **both** the worker and metadata hints for local `status`, `diff` and `save`, forcing content reads. The same setting works for a one-off check while monitoring is active.
+After the writer finishes, use `flow status --verify`, `flow diff --verify` or `flow save --verify "message"` for an individual command. A verified save reads all contents, including files without events, even if you also edited other files. For an entire session with these workloads, stop monitoring and run Flow with `FLOW_NO_MONITOR` set. This bypasses **both** the worker and metadata hints for local `status`, `diff` and `save`, forcing content reads. The same setting works for a one-off check while monitoring is active.
 
 ```sh
 export FLOW_NO_MONITOR=1

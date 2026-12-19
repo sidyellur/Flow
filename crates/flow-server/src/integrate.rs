@@ -14,31 +14,71 @@ use axum::{
 use flow_core::*;
 use sqlx::PgConnection;
 
-async fn ancestor(db: &mut PgConnection, r: &str, x: &str, y: &str) -> Result<String> {
+// None denotes several maximal bases. Missing or unrelated heads are errors.
+async fn ancestor(db: &mut PgConnection, r: &str, x: &str, y: &str) -> Result<Option<String>> {
+    // A tip reachable from the other is the unique maximal base. Prove that
+    // common case with bounded indexed lookups, even under the branch lock.
+    // A miss proves nothing: fall through to the exact two-parent walk.
+    // LATERAL LIMIT 1 keeps recursive probes on the (repo,id) key even
+    // with stale statistics that underestimate the size of a new repository.
+    let recent: Option<String> = sqlx::query_scalar(
+        "WITH RECURSIVE recent(goal,id,first_parent,second_parent,depth) AS (
+           SELECT CASE WHEN id=$2 THEN $3 ELSE $2 END,id,first_parent,second_parent,1
+           FROM revisions WHERE repo=$1 AND id IN ($2,$3)
+           UNION ALL
+           SELECT w.goal,v.id,v.first_parent,v.second_parent,w.depth+1
+           FROM recent w CROSS JOIN LATERAL (
+             SELECT id,first_parent,second_parent FROM revisions
+             WHERE repo=$1 AND id=w.first_parent LIMIT 1
+           ) v
+           WHERE w.depth<32
+         ) SELECT goal FROM recent WHERE goal IN (id,first_parent,second_parent) LIMIT 1",
+    )
+    .bind(r)
+    .bind(x)
+    .bind(y)
+    .fetch_optional(&mut *db)
+    .await?;
+    if recent.is_some() {
+        return Ok(recent);
+    }
+
     // A maximal common ancestor has no child in the common set. In a
     // criss-cross history no single one is safe to choose arbitrarily.
-    let ids:Vec<String>=sqlx::query_scalar(
+    let ids: Vec<String> = sqlx::query_scalar(
         "WITH RECURSIVE walk(side,id) AS (
            SELECT side,id FROM (VALUES (1,$2::text),(2,$3::text)) seeds(side,id)
            JOIN revisions USING(id) WHERE repo=$1
            UNION
            SELECT w.side,unnest(ARRAY[v.first_parent,v.second_parent])
-           FROM walk w JOIN revisions v ON v.repo=$1 AND v.id=w.id
+           FROM walk w CROSS JOIN LATERAL (
+             SELECT first_parent,second_parent FROM revisions
+             WHERE repo=$1 AND id=w.id LIMIT 1
+           ) v
          ), common AS (
            SELECT id FROM walk WHERE id IS NOT NULL GROUP BY id HAVING count(*)=2
          ) SELECT id FROM common EXCEPT
-           SELECT unnest(ARRAY[first_parent,second_parent]) FROM common JOIN revisions USING(id) WHERE repo=$1 LIMIT 2"
-    ).bind(r).bind(x).bind(y).fetch_all(db).await?;
+           SELECT unnest(ARRAY[first_parent,second_parent]) FROM common c CROSS JOIN LATERAL (
+             SELECT first_parent,second_parent FROM revisions
+             WHERE repo=$1 AND id=c.id LIMIT 1
+           ) v LIMIT 2",
+    )
+    .bind(r)
+    .bind(x)
+    .bind(y)
+    .fetch_all(db)
+    .await?;
     match ids.len() {
         0 => Err(Error::missing("common ancestor")),
-        1 => Ok(ids.into_iter().next().unwrap()),
-        _ => Err(Error::new(
-            StatusCode::CONFLICT,
-            "ambiguous_base",
-            "Multiple merge bases. Reapply the intended changes in a fresh workspace.",
-        )),
+        1 => Ok(ids.into_iter().next()),
+        _ => Ok(None),
     }
 }
+
+fn ambiguous() -> Error {
+    Error(StatusCode::CONFLICT, ErrorResponse::ambiguous_base())
+}
+
 pub async fn base(
     a: Actor,
     State(app): State<App>,
@@ -46,7 +86,9 @@ pub async fn base(
 ) -> Result<Json<Revision>> {
     let mut db = app.pool.acquire().await?;
     Ok(Json(Revision {
-        id: ancestor(&mut db, &a.repo, &q.from, &q.to).await?,
+        id: ancestor(&mut db, &a.repo, &q.from, &q.to)
+            .await?
+            .ok_or_else(ambiguous)?,
     }))
 }
 
@@ -125,7 +167,15 @@ async fn combine(
     if dest == source {
         return Ok((dest.into(), Patch::new()));
     }
-    let base = ancestor(db, r, dest, source).await?;
+    let Some(base) = ancestor(db, r, dest, source).await? else {
+        // Even when no single base can be chosen, identical tips can
+        // converge without inferring any content change. Keep both parents.
+        let tree = root(db, r, dest).await?;
+        if root(db, r, source).await? != tree {
+            return Err(ambiguous());
+        }
+        return join(db, a, dest, source, tree, Patch::new()).await;
+    };
     if base == source {
         return Ok((dest.into(), Patch::new()));
     }
@@ -162,6 +212,17 @@ async fn combine(
             let patch = reconcile(db, app, r, &common, incoming, current).await?;
             (flow_storage::apply(db, r, &to, &patch).await?, patch)
         };
+    join(db, a, dest, source, tree, patch).await
+}
+
+async fn join(
+    db: &mut PgConnection,
+    a: &Actor,
+    dest: &str,
+    source: &str,
+    tree: String,
+    patch: Patch,
+) -> Result<(String, Patch)> {
     let id = record(
         db,
         a,
