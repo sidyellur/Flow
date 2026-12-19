@@ -6,7 +6,7 @@ The CLI embeds [flow-local](../crates/flow-local/src). It records immutable snap
 
 ## Server mode
 
-Flow runs on one server with a private PostgreSQL database and a durable object directory. Clients need network access to the server to save, inspect remote state, and integrate work. Server operations never invoke Git, a model or project scripts.
+Flow runs on one server with a private PostgreSQL database and a durable object directory. [Hybrid clients](hybrid.md) save offline and need the network for replication, remote inspection and publication. Direct online clients also require it to save. Server operations never invoke Git, a model or project scripts.
 
 ```text
 local working files ─ flow-cli ─ flow-client ─┐
@@ -20,7 +20,7 @@ HTTP agent (no checkout) ──────────────────�
 ## Follow one edit
 
 1. A writer opens a workspace. The server records an owner, branch, revision, and optional paths. If using the CLI, the client materializes the selected files, keeps a manifest in `.flow/`, and excludes its local state from versioning.
-2. On save, the client hashes local files, uploads new content, and sends path changes. An API agent can do the same with a single path and the base revision. The server checks membership, the expected head, paths, and blob registrations. It records a new revision and moves just this workspace in a single transaction.
+2. On a direct server save or hybrid checkpoint, the client hashes local files, uploads new content, and sends path changes. An API agent can do the same with a single path and the base revision. The server checks membership, the expected head, paths, and blob registrations. It records a new revision and moves just this workspace in a single transaction.
 3. The writer can inspect the revision before submitting. Submission reconciles the workspace with the current branch, evaluates the resulting patch against repository policy, and either publishes it, records a proposal, or returns an error. The client can sync the combined result into the workspace.
 4. Other writers may keep using their previous revisions. Shared history is immutable through Flow's API. A correction is another changeset.
 
@@ -44,6 +44,6 @@ Repository members can read all repository data, including historical revisions,
 
 ## Deployment limits
 
-The working tree represents file bytes and paths. Even a fully checked out workspace lacks server history, executable bits, symlinks, and empty directories. Use the [recovery procedure](../README.md#back-up-and-restore) to protect both stores. Keep the old system authoritative during a trial. Test a separate restoration and compare contents before depending on a deployment.
+Working trees preserve file bytes, paths, executable bits and safe relative symlinks. They omit server history and empty directories. Use the [recovery procedure](../README.md#back-up-and-restore) to protect both stores. Keep the old system authoritative during a trial. Test a separate restoration and compare contents before depending on a deployment.
 
 The HTTP service buffers individual objects and JSON requests, up to 128 MiB per request. Size concurrency limits for the largest files you expect. Very wide directories, deep merge graphs, full worktree scans, and many small sequential file transfers are distinct bottlenecks. There is no distributed failover or untrusted multi-tenant hardening in this release.

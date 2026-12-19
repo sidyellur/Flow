@@ -6,7 +6,7 @@ These commands apply to a **local** Flow repository. They run offline. A checkou
 
 ## Interrupted checkouts
 
-Flow 0.4.1 journals changes to an existing local workspace during switch, start, sync, merge, undo and restore. If a command fails partway, Flow attempts to roll back before releasing the checkout lock. If the process is interrupted, run `flow status` from the project root before making new edits. Flow keeps a published operation or completed restore. Otherwise it restores the previous working files. You can retry recovery after another interruption.
+Since 0.4.1 Flow journals changes to an existing local workspace during switch, start, sync, merge, undo and restore. If a command fails partway, Flow attempts to roll back before releasing the checkout lock. If the process is interrupted, run `flow status` from the project root before making new edits. Flow keeps a published operation or completed restore. Otherwise it restores the previous working files. You can retry recovery after another interruption.
 
 If recovery finds a conflicting local edit or an unsafe path, preserve a copy of the checkout including `.flow/checkout-v1`. Move the conflicting files outside the checkout, fix any permissions and retry `flow status`. Compare your files before reapplying edits. Keep original backups. This mechanism covers process interruption and ordinary installation failures. Sudden power loss or disk damage can still require a backup.
 

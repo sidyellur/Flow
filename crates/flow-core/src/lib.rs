@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 /// Maximum uncompressed file size in the v1 protocol.
 pub const MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
 
-/// File paths mapped to content hashes at a single revision.
+mod entry;
+pub use entry::{check_link_graph, validate_link, FileEntry, EXECUTABLE, REGULAR, SYMLINK};
+
+/// File paths mapped to encoded file entries at a single revision.
 pub type Tree = BTreeMap<String, String>;
 /// Missing paths are untouched. A null value explicitly removes a file.
 pub type Patch = BTreeMap<String, Option<String>>;
 
-mod merge;
+pub mod merge;
 mod validation;
 
 pub use merge::{merge_bytes, path_collisions};
@@ -21,3 +24,6 @@ pub use validation::{
 
 mod protocol;
 pub use protocol::*;
+
+mod coordination;
+pub use coordination::*;

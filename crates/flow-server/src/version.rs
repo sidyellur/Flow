@@ -109,22 +109,56 @@ pub async fn start(
     for p in &c.paths {
         validate_path(p).map_err(Error::bad)?;
     }
-    let row=sqlx::query("INSERT INTO workspaces(repo,name,owner_name,branch,base,head,paths)
-        SELECT repo,$2,$3,name,COALESCE($4,head),COALESCE($4,head),$5 FROM branches WHERE repo=$1 AND name=$6 RETURNING *")
-        .bind(a.repo).bind(c.name).bind(a.name).bind(c.at).bind(c.paths).bind(c.branch).fetch_one(&app.pool).await?;
+    let row = sqlx::query(
+        "INSERT INTO workspaces(repo,name,owner_name,branch,base,head,paths,base_was_tip)
+        SELECT repo,$2,$3,name,COALESCE($4,head),COALESCE($4,head),$5,COALESCE($4,head)=head
+        FROM branches WHERE repo=$1 AND name=$6 RETURNING *",
+    )
+    .bind(a.repo)
+    .bind(c.name)
+    .bind(a.name)
+    .bind(c.at)
+    .bind(c.paths)
+    .bind(c.branch)
+    .fetch_one(&app.pool)
+    .await?;
     Ok(Json(from_row(row)))
 }
+#[derive(Deserialize)]
+pub struct WorkspaceQuery {
+    #[serde(default)]
+    write: bool,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceAccess {
+    #[serde(flatten)]
+    workspace: Workspace,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writable: Option<bool>,
+}
+
 pub async fn workspace(
     a: Actor,
     State(app): State<App>,
     Path((_, name)): Path<(String, String)>,
-) -> Result<Json<Workspace>> {
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<WorkspaceAccess>> {
     let row = sqlx::query("SELECT * FROM workspaces WHERE repo=$1 AND name=$2")
         .bind(&a.repo)
         .bind(name)
         .fetch_one(&app.pool)
         .await?;
-    Ok(Json(from_row(row)))
+    let workspace = from_row(row);
+    if q.write {
+        // A preflight avoids uploading objects on behalf of a different
+        // workspace owner. Mutations still recheck authority under lock.
+        a.owner(&workspace)?;
+    }
+    Ok(Json(WorkspaceAccess {
+        workspace,
+        writable: q.write.then_some(true),
+    }))
 }
 #[derive(Deserialize)]
 pub struct Head {
@@ -254,11 +288,32 @@ pub async fn show(
     State(app): State<App>,
     Path((_, id)): Path<(String, String)>,
 ) -> Result<Json<Details>> {
-    let row=sqlx::query("SELECT *, to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') stamp FROM revisions WHERE repo=$1 AND id=$2")
-        .bind(&a.repo).bind(id).fetch_one(&app.pool).await?;
+    let row = sqlx::query(
+        r#"SELECT r.*, to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') stamp,
+                  c.local_id, c.workspace, c.owner_name, c.task, c.base
+           FROM revisions r LEFT JOIN checkpoints c ON (r.repo, r.id) = (c.repo, c.revision)
+           WHERE r.repo=$1 AND r.id=$2"#,
+    )
+    .bind(&a.repo)
+    .bind(&id)
+    .fetch_one(&app.pool)
+    .await?;
+    let checkpoint = row
+        .get::<Option<String>, _>("local_id")
+        .map(|local_id| Checkpoint {
+            repo: a.repo,
+            revision: id,
+            local_id,
+            workspace: row.get("workspace"),
+            owner: row.get("owner_name"),
+            author: row.get("author"),
+            task: row.get("task"),
+            base: row.get("base"),
+        });
     Ok(Json(Details {
         commit: commit(&row),
         changes: row.get::<DbJson<Patch>, _>("patch").0,
+        checkpoint,
     }))
 }
 
@@ -375,6 +430,16 @@ pub async fn save(
             "Supply a message (max 16 KiB) and at least one change",
         ));
     }
+    if let Some(checkpoint) = &c.checkpoint {
+        if !blake3::Hash::from_hex(&checkpoint.local_id)
+            .is_ok_and(|id| id.to_hex().as_str() == checkpoint.local_id)
+        {
+            return Err(Error::bad(
+                "Use a 64-digit lowercase hexadecimal local revision ID",
+            ));
+        }
+        crate::coordination::validate_task(&checkpoint.task)?;
+    }
     for path in c.changes.keys() {
         validate_path(path).map_err(Error::bad)?;
         if !w.paths.is_empty()
@@ -386,10 +451,15 @@ pub async fn save(
             return Err(Error::bad(format!("{path} outside workspace paths")));
         }
     }
-    let hashes = c
+    let entries = c
         .changes
         .values()
         .flatten()
+        .map(|value| FileEntry::decode(value).map_err(Error::bad))
+        .collect::<Result<Vec<_>>>()?;
+    let hashes = entries
+        .iter()
+        .map(|entry| &entry.hash)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
@@ -409,6 +479,7 @@ pub async fn save(
     if tree == old {
         return Err(Error::bad("No changes to save"));
     }
+    crate::content::validate_links(&mut tx, &app, r, &old, &tree, &c.changes).await?;
     let id = record(
         &mut tx,
         &a,
@@ -419,6 +490,22 @@ pub async fn save(
         &tree,
     )
     .await?;
+    if let Some(checkpoint) = &c.checkpoint {
+        // Commit identity, mapping, workspace move and receipt become visible together.
+        sqlx::query(
+            "INSERT INTO checkpoints(repo,revision,local_id,workspace,owner_name,task,base)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(r)
+        .bind(&id)
+        .bind(&checkpoint.local_id)
+        .bind(&w.name)
+        .bind(a.human_owner())
+        .bind(&checkpoint.task)
+        .bind(&w.base)
+        .execute(&mut *tx)
+        .await?;
+    }
     move_workspace(&mut tx, &mut w, r, id.clone()).await?;
     finish(tx, &a, &c.key, Revision { id }).await
 }

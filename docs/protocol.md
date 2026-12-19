@@ -18,9 +18,11 @@ It creates a demo repository and a writer account, switches to that account, sav
 - Names of repositories, members, branches, and workspaces use 1–64 ASCII letters, digits, dots, underscores, or hyphens. Start with a letter, digit, or underscore. Repository names are single identifiers.
 - Revision IDs are opaque UUID strings. Supply a revision ID wherever the tables use `rev`. Resolve a moving branch once through `GET /branches` and pin subsequent reads to its `head`.
 - Use relative UTF-8 paths with `/` separators. Percent-encode path components and query values when building URLs. Each path permits at most 128 components, 255 bytes per component, 4,096 bytes total. No empty segments, dot segments, backslashes, control characters, trailing spaces or dots, Windows device names, or reserved characters `: " < > | ? *`. The names `.flow` and `.git` are reserved at every level regardless of ASCII case.
-- A tree maps paths to BLAKE3 hashes of uncompressed file content. A patch maps changed paths to replacement hashes or `null` to delete a file. Omitting a path leaves it unchanged. A zero-byte file has a real hash.
+- A tree maps paths to BLAKE3 hashes of uncompressed file content. Regular files use the plain hash, executables use `100755:HASH`, and links use `120000:HASH` for a validated relative target. Download blobs by bare hash. A patch maps changed paths to replacement entries or `null` to delete a file. Omitting a path leaves it unchanged. A zero-byte file has a real hash.
 - A path filter matches the exact path or its descendants. For example, `src` matches `src/lib.rs` and excludes `src2/lib.rs`. Sparse paths limit work in a workspace. Read access is repository-wide.
 - See [the wire types](../crates/flow-core/src/protocol.rs) for exact field types. In the tables below, braces list object fields, brackets denote arrays, and `?` marks optional fields.
+
+See [agent delegation and activity](coordination.md) for owner-scoped, expiring credentials, heartbeat payloads and overlap hints. [Hybrid checkpoints](hybrid.md) use the existing changeset endpoint with optional `checkpoint` metadata containing `local_id` (64 lowercase hex digits) and `task`. The local ID is client-supplied. Server revision IDs remain authoritative.
 
 ## Access
 
@@ -53,7 +55,7 @@ All routes below have the prefix **`/repos/{repo}`**.
 | `GET /diff?from=rev&to=rev` | | Patch taking `from` to `to` |
 | `GET /merge-base?from=rev&to=rev` | | `{id}` for a common ancestor |
 | `GET /history?at=rev` | Optional `limit` (1–10,000, default 100) and exact file `path` | Array of commits, newest first, including both sides of merges |
-| `GET /changesets/{id}` | | `{commit, changes}` with a patch relative to the first parent |
+| `GET /changesets/{id}` | | `{commit, changes, checkpoint?}` with a patch relative to the first parent |
 
 A commit contains `id`, ordered `parents`, `author`, `author_type`, `message`, and `timestamp`. A merge preserves both parent IDs. Uploads alone create no revision.
 
@@ -65,10 +67,10 @@ A workspace contains `name`, `owner`, `branch`, `base`, `head`, and `paths`. Whe
 | --- | --- | --- |
 | `GET /workspaces` | | Array of workspaces |
 | `POST /workspaces` | `{name, branch, at?, paths?}` | New workspace |
-| `GET /workspaces/{name}` | | Workspace |
+| `GET /workspaces/{name}` | Optional `?write=true` checks write authority | Workspace, plus `writable: true` when verified |
 | `DELETE /workspaces/{name}?head=rev` | Expected head in query | Removed workspace |
 | `POST /workspaces/{name}/sync` | `{expected_head, at, key}` | Workspace after incorporating revision `at` |
-| `POST /changesets` | `{workspace, expected_head, message, changes, key}` | `{id}` of saved revision |
+| `POST /changesets` | `{workspace, expected_head, message, changes, key, checkpoint?}` | `{id}` of saved revision |
 | `POST /submissions` | `{workspace, expected_head, target, key, expected_target?}` | Outcome |
 | `GET /reviews` | | Open requests, newest first. Each contains `candidate`, `target`, `expected`, `requester`, and `stale`. |
 | `POST /approvals` | `{candidate}` | Outcome |

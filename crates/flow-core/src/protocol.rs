@@ -96,6 +96,31 @@ pub struct Commit {
 pub struct Details {
     pub commit: Commit,
     pub changes: Patch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// Client-supplied snapshot label. The local ID cannot identify or authorize a server revision.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointRequest {
+    pub local_id: String,
+    pub task: String,
+}
+
+/// Durable origin of one saved snapshot. The server supplies all identity fields.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct Checkpoint {
+    pub repo: String,
+    pub revision: String,
+    pub local_id: String,
+    pub workspace: String,
+    /// Human responsible for the authenticated author, if known.
+    pub owner: Option<String>,
+    pub author: String,
+    pub task: String,
+    /// Server workspace base at checkpoint time.
+    pub base: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -106,6 +131,9 @@ pub struct Save {
     pub message: String,
     pub changes: Patch,
     pub key: String,
+    // Preserve the exact request fingerprint of legacy saves and retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<CheckpointRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -178,6 +206,20 @@ impl std::fmt::Debug for Member {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_save_fingerprints_and_details_are_unchanged() {
+        let save =
+            r#"{"workspace":"w","expected_head":"r","message":"m","changes":{"f":null},"key":"k"}"#;
+        let parsed: Save = serde_json::from_str(save).unwrap();
+        assert_eq!(parsed.checkpoint, None);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), save);
+
+        let details = r#"{"commit":{"id":"r","parents":[],"author":"a","author_type":"human","message":"m","timestamp":"t"},"changes":{}}"#;
+        let parsed: Details = serde_json::from_str(details).unwrap();
+        assert_eq!(parsed.checkpoint, None);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), details);
+    }
 
     #[test]
     fn invalid_request_fields_never_silently_disappear() {

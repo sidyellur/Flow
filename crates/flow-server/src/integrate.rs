@@ -11,11 +11,10 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use flow_core::*;
+use flow_core::{merge::Relation, *};
 use sqlx::PgConnection;
 
-// None denotes several maximal bases. Missing or unrelated heads are errors.
-async fn ancestor(db: &mut PgConnection, r: &str, x: &str, y: &str) -> Result<Option<String>> {
+async fn relation(db: &mut PgConnection, r: &str, x: &str, y: &str) -> Result<Relation> {
     // A tip reachable from the other is the unique maximal base. Prove that
     // common case with bounded indexed lookups, even under the branch lock.
     // A miss proves nothing: fall through to the exact two-parent walk.
@@ -39,8 +38,8 @@ async fn ancestor(db: &mut PgConnection, r: &str, x: &str, y: &str) -> Result<Op
     .bind(y)
     .fetch_optional(&mut *db)
     .await?;
-    if recent.is_some() {
-        return Ok(recent);
+    if let Some(id) = recent {
+        return Ok(Relation::from_bases(x, y, [id.as_str()]));
     }
 
     // A maximal common ancestor has no child in the common set. In a
@@ -68,11 +67,7 @@ async fn ancestor(db: &mut PgConnection, r: &str, x: &str, y: &str) -> Result<Op
     .bind(y)
     .fetch_all(db)
     .await?;
-    match ids.len() {
-        0 => Err(Error::missing("common ancestor")),
-        1 => Ok(ids.into_iter().next()),
-        _ => Ok(None),
-    }
+    Ok(Relation::from_bases(x, y, ids.iter().map(String::as_str)))
 }
 
 fn ambiguous() -> Error {
@@ -85,74 +80,76 @@ pub async fn base(
     Query(q): Query<Range>,
 ) -> Result<Json<Revision>> {
     let mut db = app.pool.acquire().await?;
-    Ok(Json(Revision {
-        id: ancestor(&mut db, &a.repo, &q.from, &q.to)
+    let id = match relation(&mut db, &a.repo, &q.from, &q.to).await? {
+        Relation::Unrelated => return Err(Error::missing("common ancestor")),
+        Relation::Ambiguous => return Err(ambiguous()),
+        Relation::Integrated => q.to,
+        Relation::FastForward => q.from,
+        Relation::Diverged(id) => id,
+    };
+    Ok(Json(Revision { id }))
+}
+
+struct Server<'a> {
+    db: &'a mut PgConnection,
+    app: &'a App,
+    repo: &'a str,
+    common: &'a str,
+}
+
+impl merge::Storage for Server<'_> {
+    type Error = Error;
+
+    async fn base(&mut self, path: &str) -> Result<Option<FileEntry>> {
+        flow_storage::lookup(self.db, self.repo, self.common, path)
             .await?
-            .ok_or_else(ambiguous)?,
-    }))
-}
+            .as_deref()
+            .map(FileEntry::decode)
+            .transpose()
+            .map_err(Error::internal)
+    }
 
-async fn bytes(app: &App, r: &str, hash: &Option<String>) -> Result<Option<Vec<u8>>> {
-    match hash {
-        Some(h) => Ok(Some(app.store.get(r, h).await?)),
-        None => Ok(None),
+    async fn blob(&mut self, hash: &str) -> Result<Vec<u8>> {
+        Ok(self.app.store.get(self.repo, hash).await?)
+    }
+
+    async fn put(&mut self, data: Vec<u8>) -> Result<String> {
+        content::put(self.db, self.app, self.repo, data).await
+    }
+
+    fn invalid(message: String) -> Error {
+        Error::internal(message)
     }
 }
 
-async fn reconcile(
+/// A branch only advances to descendants. If this workspace forked at its
+/// branch tip, that base is still reachable from the locked destination.
+/// For a one-parent child of the base, the only possible newer common
+/// ancestor is the child itself. A distinct leaf cannot be an ancestor.
+///
+/// Run *after* taking the branch lock, in a fresh statement snapshot. A
+/// submit that waited for the lock must see children added by the winner.
+async fn submitted_base(
     db: &mut PgConnection,
-    app: &App,
-    r: &str,
-    common: &str,
-    mut incoming: Patch,
-    current: Patch,
-) -> Result<Patch> {
-    let mut conflicts = path_collisions(&incoming, &current);
-    for (path, theirs) in current {
-        let Some(ours) = incoming.get(&path).cloned() else {
-            continue;
-        };
-        if ours == theirs {
-            incoming.remove(&path);
-            continue;
-        }
-        let base = flow_storage::lookup(db, r, common, &path).await?;
-        let result = merge_bytes(
-            bytes(app, r, &base).await?.as_deref(),
-            bytes(app, r, &ours).await?.as_deref(),
-            bytes(app, r, &theirs).await?.as_deref(),
-        );
-        match result {
-            Ok(Some(data)) => {
-                let hash = content::put(db, app, r, data).await?;
-                if Some(&hash) == theirs.as_ref() {
-                    incoming.remove(&path);
-                } else {
-                    incoming.insert(path, Some(hash));
-                }
-            }
-            Ok(None) => {
-                incoming.insert(path, None);
-            }
-            Err(kind) => conflicts.push(Conflict {
-                path,
-                kind: kind.into(),
-                base,
-                ours,
-                theirs,
-            }),
-        }
+    repo: &str,
+    w: &Workspace,
+    target: &str,
+) -> Result<Option<String>> {
+    if w.branch != target {
+        return Ok(None);
     }
-    if !conflicts.is_empty() {
-        let mut err = Error::new(
-            StatusCode::CONFLICT,
-            "conflict",
-            "Resolve the conflicting paths against the current target before submitting.",
-        );
-        err.1.conflicts = conflicts;
-        return Err(err);
-    }
-    Ok(incoming)
+    Ok(sqlx::query_scalar(
+        "SELECT w.base FROM workspaces w JOIN revisions s ON s.repo=w.repo AND s.id=w.head
+         WHERE w.repo=$1 AND w.name=$2 AND w.head=$3 AND w.base_was_tip
+           AND s.first_parent=w.base AND s.second_parent IS NULL
+           AND NOT EXISTS (SELECT 1 FROM revisions WHERE repo=$1 AND first_parent=$3)
+           AND NOT EXISTS (SELECT 1 FROM revisions WHERE repo=$1 AND second_parent=$3)",
+    )
+    .bind(repo)
+    .bind(&w.name)
+    .bind(&w.head)
+    .fetch_optional(db)
+    .await?)
 }
 
 async fn combine(
@@ -162,23 +159,30 @@ async fn combine(
     dest: &str,
     source: &str,
     review: bool,
+    known_base: Option<String>,
 ) -> Result<(String, Patch)> {
     let r = &a.repo;
     if dest == source {
         return Ok((dest.into(), Patch::new()));
     }
-    let Some(base) = ancestor(db, r, dest, source).await? else {
-        // Even when no single base can be chosen, identical tips can
-        // converge without inferring any content change. Keep both parents.
-        let tree = root(db, r, dest).await?;
-        if root(db, r, source).await? != tree {
-            return Err(ambiguous());
-        }
-        return join(db, a, dest, source, tree, Patch::new()).await;
+    let ancestry = match known_base {
+        Some(id) => Relation::from_bases(dest, source, [id.as_str()]),
+        None => relation(db, r, dest, source).await?,
     };
-    if base == source {
-        return Ok((dest.into(), Patch::new()));
-    }
+    let base = match ancestry {
+        Relation::Unrelated => return Err(Error::missing("common ancestor")),
+        Relation::Integrated => return Ok((dest.into(), Patch::new())),
+        Relation::FastForward => dest.to_owned(),
+        Relation::Diverged(id) => id,
+        Relation::Ambiguous => {
+            // Identical tips can converge without choosing a base. Keep both parents.
+            let tree = root(db, r, dest).await?;
+            if root(db, r, source).await? != tree {
+                return Err(ambiguous());
+            }
+            return join(db, a, dest, source, tree, Patch::new()).await;
+        }
+    };
     // Fetch all three roots together. A direct child already carries the
     // exact delta against its first parent, including explicit deletions.
     let (common, from, to, direct): (String, String, String, Option<sqlx::types::Json<Patch>>) =
@@ -199,7 +203,10 @@ async fn combine(
         Some(patch) => patch.0,
         None => flow_storage::diff(db, r, &common, &from).await?,
     };
-    if base == dest && !review {
+    if base == dest {
+        if review {
+            return join(db, a, dest, source, from, incoming).await;
+        }
         return Ok((source.into(), incoming));
     }
     // Disjoint directories can be transplanted intact. Otherwise narrow
@@ -209,9 +216,27 @@ async fn combine(
             (tree, incoming)
         } else {
             let current = flow_storage::intersecting_diff(db, r, &common, &to, &incoming).await?;
-            let patch = reconcile(db, app, r, &common, incoming, current).await?;
+            let mut storage = Server {
+                db,
+                app,
+                repo: r,
+                common: &common,
+            };
+            let patch = match merge::reconcile(&mut storage, current, incoming).await? {
+                merge::Outcome::Merged(patch) => patch,
+                merge::Outcome::Conflicts(conflicts) => {
+                    let mut err = Error::new(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "Resolve the conflicting paths against the current target before submitting.",
+                );
+                    err.1.conflicts = conflicts;
+                    return Err(err);
+                }
+            };
             (flow_storage::apply(db, r, &to, &patch).await?, patch)
         };
+    content::validate_links(db, app, r, &to, &tree, &patch).await?;
     join(db, a, dest, source, tree, patch).await
 }
 
@@ -246,14 +271,7 @@ pub async fn sync(
         return Ok(Json(out));
     }
     let mut w = lock_workspace(&mut tx, &a, &name, &c.expected_head).await?;
-    let (id, _) = combine(&mut tx, &app, &a, &w.head, &c.at, false)
-        .await
-        .map_err(|mut e| {
-            for conflict in &mut e.1.conflicts {
-                std::mem::swap(&mut conflict.ours, &mut conflict.theirs);
-            }
-            e
-        })?;
+    let (id, _) = combine(&mut tx, &app, &a, &w.head, &c.at, false, None).await?;
     move_workspace(&mut tx, &mut w, &a.repo, id).await?;
     finish(tx, &a, &c.key, w).await
 }
@@ -313,7 +331,13 @@ pub async fn submit(
     if c.expected_target.as_ref().is_some_and(|h| h != &dest) {
         return Err(Error::stale());
     }
-    let (candidate, patch) = combine(&mut tx, &app, &a, &dest, &w.head, p.review).await?;
+    let base = submitted_base(&mut tx, r, &w, &c.target).await?;
+    let (candidate, patch) = combine(&mut tx, &app, &a, &dest, &w.head, p.review, base)
+        .await
+        .map_err(|mut e| {
+            merge::swap_sides(&mut e.1.conflicts);
+            e
+        })?;
     check(&p, &patch)?;
     let outcome = if p.review && candidate != dest {
         sqlx::query(

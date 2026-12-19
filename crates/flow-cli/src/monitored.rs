@@ -38,12 +38,18 @@ pub fn changes(
         _ => return Ok(None),
     }
     let rules = working::ignore_rules(contents.as_deref())?;
-    let mut scanner = working::Scanner::new(store, tracked, save);
+    let sparse = working::sparse(store)?;
+    let mut scanner = working::Scanner::new(tracked, save.then_some(store));
     let mut delta = Vec::new();
     let mut pending = 0;
     #[cfg(unix)]
     let root = fs::symlink_metadata(&store.root)?;
     for path in paths.iter().collect::<BTreeSet<_>>() {
+        // Outside events may be ignored, or a new file that must block a
+        // sparse save. Let the full scan apply the same rules as checkout.
+        if !working::selected(path, &sparse) {
+            return Ok(None);
+        }
         // Validate all components and inspect each ancestor without following
         // links. A missing ancestor is a structural change, not a leaf delete.
         let Ok(file) = working::checked_path(&store.root, path) else {
@@ -93,7 +99,7 @@ pub fn changes(
         }
     }
     // All accepted entries are regular files, so the link graph is empty.
-    scanner.finish(tracked)?;
+    scanner.finish(&store.root, tracked)?;
     Ok(Some(delta))
 }
 

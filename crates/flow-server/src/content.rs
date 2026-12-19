@@ -11,6 +11,7 @@ use axum::{
 use flow_core::*;
 use serde::Deserialize;
 use sqlx::{types::Json as DbJson, PgConnection, Row};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 pub struct At {
@@ -76,7 +77,51 @@ pub async fn file(
     let hash = flow_storage::lookup(&mut db, &a.repo, &h, &path)
         .await?
         .ok_or_else(|| Error::missing("file"))?;
-    Ok(app.store.get(&a.repo, &hash).await?.into())
+    let entry = FileEntry::decode(&hash).map_err(Error::internal)?;
+    Ok(app.store.get(&a.repo, &entry.hash).await?.into())
+}
+
+// Revalidate the complete link graph when snapshots are combined. Two
+// individually safe relative targets can escape the root when chained.
+pub async fn validate_links(
+    db: &mut PgConnection,
+    app: &App,
+    repo: &str,
+    parent: &str,
+    root: &str,
+    patch: &Patch,
+) -> Result<()> {
+    let mut links = sqlx::query_scalar::<_, DbJson<BTreeMap<String, String>>>(
+        "SELECT targets FROM flow_link_roots WHERE repo=$1 AND root=$2",
+    )
+    .bind(repo)
+    .bind(parent)
+    .fetch_optional(&mut *db)
+    .await?
+    .unwrap_or_default()
+    .0;
+    for (path, value) in patch {
+        links.remove(path);
+        if let Some(hash) = value.as_deref().and_then(|v| v.strip_prefix("120000:")) {
+            let size: i64 = sqlx::query_scalar("SELECT size FROM blobs WHERE repo=$1 AND hash=$2")
+                .bind(repo)
+                .bind(hash)
+                .fetch_one(&mut *db)
+                .await?;
+            if size > MAX_PATH_BYTES as i64 {
+                return Err(Error::bad("Link target too long"));
+            }
+            let target = String::from_utf8(app.store.get(repo, hash).await?)
+                .map_err(|_| Error::bad("Non-UTF-8 link target"))?;
+            links.insert(path.clone(), target);
+        }
+    }
+    if !links.is_empty() {
+        check_link_graph(&links, |_| false, |_| false).map_err(Error::bad)?;
+        sqlx::query("INSERT INTO flow_link_roots(repo,root,targets) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(repo).bind(root).bind(DbJson(links)).execute(db).await?;
+    }
+    Ok(())
 }
 pub async fn tree(a: Actor, State(app): State<App>, Query(q): Query<At>) -> Result<Json<Tree>> {
     if let Some(p) = &q.path {
@@ -110,6 +155,10 @@ pub async fn rebuild(a: Actor, State(app): State<App>) -> Result<Json<Revision>>
         .bind(r)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM flow_link_roots WHERE repo=$1")
+        .bind(r)
+        .execute(&mut *tx)
+        .await?;
     let mut last = 0_i64;
     loop {
         let rows = sqlx::query(
@@ -128,6 +177,7 @@ pub async fn rebuild(a: Actor, State(app): State<App>) -> Result<Json<Revision>>
             last = row.get("seq");
             let DbJson(patch): DbJson<Patch> = row.get("patch");
             let result = flow_storage::apply(&mut tx, r, row.get("parent"), &patch).await?;
+            validate_links(&mut tx, &app, r, row.get("parent"), &result, &patch).await?;
             if result != row.get::<String, _>("root") {
                 return Err(Error::internal(
                     "Rebuilt tree did not match stored revision",

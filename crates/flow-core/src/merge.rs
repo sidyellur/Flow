@@ -1,7 +1,11 @@
-//! Conservative, line-oriented three-way merging for concurrent edits.
+//! Shared three-way integration. Callers supply immutable storage and publish
+//! the resulting patch only after checking the complete tree and their policy.
 
-use crate::{Conflict, Patch};
-use std::collections::BTreeSet;
+mod history;
+pub use history::{walk, Relation};
+
+use crate::{Conflict, FileEntry, Patch, SYMLINK};
+use std::{collections::BTreeSet, future::Future};
 
 // Diff cost grows with lines and edit distance. Keep it bounded for server
 // workers. A single writer can still add, edit or delete any file size.
@@ -27,16 +31,132 @@ pub fn path_collisions(ours: &Patch, theirs: &Patch) -> Vec<Conflict> {
             }
         }
     }
+    let hash = |side: &Patch, path: &str| {
+        side.get(path)?.as_deref().map(|value| {
+            // Patches contain validated entries. Conflict readers fetch the
+            // raw blob, even when the entry carries a mode tag.
+            value.split_once(':').map_or(value, |(_, id)| id).to_owned()
+        })
+    };
     paths
         .into_iter()
         .map(|path| Conflict {
             path: path.into(),
             kind: "file_directory".into(),
             base: None,
-            ours: ours.get(path).cloned().flatten(),
-            theirs: theirs.get(path).cloned().flatten(),
+            ours: hash(ours, path),
+            theirs: hash(theirs, path),
         })
         .collect()
+}
+
+/// Storage bound to one repository and merge base. Only overlapping changes
+/// need a base lookup, and only concurrent content edits need any blob I/O.
+pub trait Storage {
+    type Error;
+    fn base(
+        &mut self,
+        path: &str,
+    ) -> impl Future<Output = Result<Option<FileEntry>, Self::Error>> + Send;
+    fn blob(&mut self, hash: &str) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send;
+    fn put(&mut self, data: Vec<u8>) -> impl Future<Output = Result<String, Self::Error>> + Send;
+    fn invalid(message: String) -> Self::Error;
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Merged(Patch),
+    Conflicts(Vec<Conflict>),
+}
+
+/// The destination is always the first parent. On submit the user's
+/// workspace is the second parent, so present its conflicts as "ours".
+pub fn swap_sides(conflicts: &mut [Conflict]) {
+    for conflict in conflicts {
+        std::mem::swap(&mut conflict.ours, &mut conflict.theirs);
+    }
+}
+
+/// Replay validated edits relative to the same base. The returned patch is
+/// relative to the destination. Its input diff can be restricted to paths
+/// intersecting the incoming changes (including ancestors and descendants).
+pub async fn reconcile<S: Storage>(
+    store: &mut S,
+    current: Patch,
+    mut incoming: Patch,
+) -> Result<Outcome, S::Error> {
+    let mut conflicts = path_collisions(&current, &incoming);
+    for (path, left) in current {
+        let Some(right) = incoming.get(&path) else {
+            continue;
+        };
+        if &left == right {
+            incoming.remove(&path);
+            continue;
+        }
+        let decode = |s: &Option<String>| {
+            s.as_deref()
+                .map(FileEntry::decode)
+                .transpose()
+                .map_err(S::invalid)
+        };
+        let base = store.base(&path).await?;
+        let ours = decode(&left)?;
+        let theirs = decode(right)?;
+        let conflict = |kind: &str| Conflict {
+            path: path.clone(),
+            kind: kind.into(),
+            base: base.as_ref().map(|e| e.hash.clone()),
+            ours: ours.as_ref().map(|e| e.hash.clone()),
+            theirs: theirs.as_ref().map(|e| e.hash.clone()),
+        };
+        let (Some(b), Some(o), Some(t)) = (&base, &ours, &theirs) else {
+            conflicts.push(conflict(if base.is_none() {
+                "add_add"
+            } else {
+                "delete_edit"
+            }));
+            continue;
+        };
+        // A link target is an indivisible value. Never line-merge links or
+        // turn an ordinary content edit into a link by combining modes.
+        if [b, o, t].iter().any(|e| e.mode == SYMLINK) {
+            conflicts.push(conflict("symlink_or_type"));
+            continue;
+        }
+        // With two regular-file modes, concurrent permission changes always
+        // agree. Resolve permissions independently of contents, even for binary files.
+        let mode = if o.mode == b.mode { t.mode } else { o.mode };
+        let hash = if o.hash == b.hash {
+            t.hash.clone()
+        } else if t.hash == b.hash || o.hash == t.hash {
+            o.hash.clone()
+        } else {
+            match merge_bytes(
+                Some(&store.blob(&b.hash).await?),
+                Some(&store.blob(&o.hash).await?),
+                Some(&store.blob(&t.hash).await?),
+            ) {
+                Ok(Some(bytes)) => store.put(bytes).await?,
+                Ok(None) => return Err(S::invalid("Unexpected deletion in a text merge".into())),
+                Err(kind) => {
+                    conflicts.push(conflict(kind));
+                    continue;
+                }
+            }
+        };
+        let entry = FileEntry { hash, mode };
+        if &entry == o {
+            incoming.remove(&path);
+        } else {
+            incoming.insert(path, Some(entry.encode()));
+        }
+    }
+    Ok(if conflicts.is_empty() {
+        Outcome::Merged(incoming)
+    } else {
+        Outcome::Conflicts(conflicts)
+    })
 }
 
 fn text(data: &[u8]) -> Result<&str, &'static str> {
@@ -80,7 +200,137 @@ pub fn merge_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{EXECUTABLE, REGULAR};
+    use futures_executor::block_on;
     use proptest::prelude::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Memory {
+        bases: BTreeMap<String, Option<FileEntry>>,
+        blobs: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl Storage for Memory {
+        type Error = String;
+        async fn base(&mut self, path: &str) -> Result<Option<FileEntry>, String> {
+            self.bases
+                .get(path)
+                .cloned()
+                .ok_or("unexpected lookup".into())
+        }
+        async fn blob(&mut self, hash: &str) -> Result<Vec<u8>, String> {
+            self.blobs
+                .get(hash)
+                .cloned()
+                .ok_or("unexpected read".into())
+        }
+        async fn put(&mut self, bytes: Vec<u8>) -> Result<String, String> {
+            self.blobs.insert("d".repeat(64), bytes);
+            Ok("d".repeat(64))
+        }
+        fn invalid(message: String) -> String {
+            message
+        }
+    }
+
+    fn file(id: &str, mode: u32) -> FileEntry {
+        FileEntry {
+            hash: id.repeat(64),
+            mode,
+        }
+    }
+
+    fn edit(id: &str, mode: u32) -> Patch {
+        Patch::from([("run".into(), Some(file(id, mode).encode()))])
+    }
+
+    #[test]
+    fn disjoint_and_identical_changes_need_no_storage_access() {
+        let mut store = Memory::default();
+        let mut current = edit("a", SYMLINK);
+        current.insert("gone".into(), None);
+        let mut incoming = current.clone();
+        current.insert("left".into(), Some(file("a", REGULAR).encode()));
+        incoming.insert("right".into(), Some(file("b", EXECUTABLE).encode()));
+        let Outcome::Merged(patch) = block_on(reconcile(&mut store, current, incoming)).unwrap()
+        else {
+            panic!("disjoint changes conflicted")
+        };
+        assert_eq!(
+            patch,
+            Patch::from([("right".into(), Some(file("b", EXECUTABLE).encode()))])
+        );
+        assert!(store.blobs.is_empty());
+    }
+
+    #[test]
+    fn mode_and_content_edits_combine_without_reading_blobs() {
+        let mut store = Memory::default();
+        for (before, after) in [(REGULAR, EXECUTABLE), (EXECUTABLE, REGULAR)] {
+            store.bases.insert("run".into(), Some(file("a", before)));
+            for (current, incoming) in [
+                (edit("a", after), edit("b", before)),
+                (edit("b", before), edit("a", after)),
+            ] {
+                let Outcome::Merged(patch) =
+                    block_on(reconcile(&mut store, current, incoming)).unwrap()
+                else {
+                    panic!("mode change conflicted with content change")
+                };
+                assert_eq!(patch, edit("b", after));
+            }
+        }
+        assert!(store.blobs.is_empty());
+    }
+
+    #[test]
+    fn line_merge_reads_raw_blobs_and_preserves_the_new_mode() {
+        let mut store = Memory::default();
+        store.bases.insert("run".into(), Some(file("a", REGULAR)));
+        store.blobs.insert("a".repeat(64), b"a\nb\nc".to_vec());
+        store.blobs.insert("b".repeat(64), b"A\nb\nc".to_vec());
+        store.blobs.insert("c".repeat(64), b"a\nb\nC".to_vec());
+        let outcome = block_on(reconcile(
+            &mut store,
+            edit("b", EXECUTABLE),
+            edit("c", REGULAR),
+        ))
+        .unwrap();
+        let Outcome::Merged(patch) = outcome else {
+            panic!("unexpected conflict")
+        };
+        assert_eq!(patch, edit("d", EXECUTABLE));
+        assert_eq!(store.blobs[&"d".repeat(64)], b"A\nb\nC");
+    }
+
+    #[test]
+    fn concurrent_type_and_shape_changes_expose_only_raw_hashes() {
+        let mut store = Memory::default();
+        store.bases.insert("run".into(), Some(file("a", REGULAR)));
+        store.bases.insert("added".into(), None);
+        let mut current = edit("b", SYMLINK);
+        let mut incoming = edit("c", EXECUTABLE);
+        current.insert("dir".into(), Some(file("b", SYMLINK).encode()));
+        incoming.insert("dir/script".into(), Some(file("c", EXECUTABLE).encode()));
+        current.insert("added".into(), Some(file("c", EXECUTABLE).encode()));
+        incoming.insert("added".into(), Some(file("c", REGULAR).encode()));
+        let Outcome::Conflicts(mut conflicts) =
+            block_on(reconcile(&mut store, current, incoming)).unwrap()
+        else {
+            panic!("incompatible types merged")
+        };
+        assert_eq!(conflicts.len(), 4);
+        assert_eq!(conflicts[0].ours, Some("b".repeat(64)));
+        assert_eq!(conflicts[1].theirs, Some("c".repeat(64)));
+        assert_eq!(conflicts[2].kind, "add_add");
+        assert_eq!(conflicts[3].kind, "symlink_or_type");
+        swap_sides(&mut conflicts);
+        assert_eq!(conflicts[3].base, Some("a".repeat(64)));
+        assert_eq!(conflicts[3].ours, Some("c".repeat(64)));
+        assert_eq!(conflicts[3].theirs, Some("b".repeat(64)));
+        assert!(store.blobs.is_empty());
+    }
 
     #[test]
     fn conflicting_file_and_directory_creations_are_grouped_by_path() {

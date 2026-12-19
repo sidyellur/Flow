@@ -91,6 +91,21 @@ pub struct Repository {
     name: String,
 }
 
+#[derive(serde::Deserialize)]
+struct WorkspaceAccess {
+    #[serde(flatten)]
+    workspace: Workspace,
+    #[serde(default)]
+    writable: bool,
+}
+
+impl WorkspaceAccess {
+    fn require_write(self) -> Result<Workspace> {
+        ensure!(self.writable, "The server did not confirm workspace write access. Upgrade the server for hybrid checkouts.");
+        Ok(self.workspace)
+    }
+}
+
 impl Repository {
     pub fn new(url: &str, token: &str, name: &str) -> Result<Self> {
         let base = Url::parse(url).context("FLOW_URL must be an absolute URL")?;
@@ -172,6 +187,14 @@ impl Repository {
 
     pub fn workspace(&self, name: &str) -> Result<Workspace> {
         read(self.get(&["workspaces", name]))
+    }
+
+    /// Older servers ignore the query parameter. An ordinary metadata
+    /// response is insufficient authorization to start a hybrid upload.
+    pub fn writable_workspace(&self, name: &str) -> Result<Workspace> {
+        validate_name(name).map_err(anyhow::Error::msg)?;
+        read::<WorkspaceAccess>(self.get(&["workspaces", name]).query(&[("write", true)]))?
+            .require_write()
     }
 
     pub fn create_workspace(&self, params: &CreateWorkspace) -> Result<Workspace> {
@@ -298,6 +321,40 @@ impl Repository {
         )
     }
 
+    pub fn delegate_agent(&self, input: &DelegateAgent) -> Result<Agent> {
+        self.post(&["agents"], input)
+    }
+
+    pub fn revoke_agent(&self, name: &str) -> Result<Revision> {
+        validate_name(name).map_err(anyhow::Error::msg)?;
+        read(
+            self.http
+                .delete(self.endpoint(&["agents", name]))
+                .bearer_auth(&self.token),
+        )
+    }
+
+    pub fn agents(&self) -> Result<Vec<Agent>> {
+        read(self.get(&["agents"]))
+    }
+
+    pub fn heartbeat(&self, input: &Heartbeat) -> Result<Activity> {
+        self.post(&["activity"], input)
+    }
+
+    pub fn activity(&self) -> Result<Vec<Activity>> {
+        read(self.get(&["activity"]))
+    }
+
+    pub fn clear_activity(&self, workspace: &str) -> Result<Revision> {
+        validate_name(workspace).map_err(anyhow::Error::msg)?;
+        read(
+            self.http
+                .delete(self.endpoint(&["activity", workspace]))
+                .bearer_auth(&self.token),
+        )
+    }
+
     pub fn rebuild(&self) -> Result<Revision> {
         read(
             self.http
@@ -310,6 +367,22 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_workspace_metadata_does_not_confirm_write_access() {
+        let mut value = serde_json::json!({"name":"work", "owner":"bot", "branch":"main",
+            "base":"a", "head":"b", "paths":[]});
+        let decode = |v| {
+            serde_json::from_value::<WorkspaceAccess>(v)
+                .unwrap()
+                .require_write()
+        };
+        assert!(decode(value.clone()).is_err());
+        value["writable"] = false.into();
+        assert!(decode(value.clone()).is_err());
+        value["writable"] = true.into();
+        assert_eq!(decode(value).unwrap().name, "work");
+    }
 
     #[test]
     fn only_remote_https_can_use_environment_proxies() {

@@ -277,12 +277,18 @@ pub async fn lookup(
         return Ok(None);
     }
     let parts: Vec<_> = path.split('/').collect();
+    // Look up the unique (repo, hash) at each level. Stale planner statistics
+    // for a growing repository can otherwise scan every directory per step.
     let rows: Vec<(String, Json<Directory>)> = sqlx::query_as(
         "WITH RECURSIVE ancestors AS (
            SELECT 1 AS depth, hash, entries FROM flow_trees WHERE repo=$1 AND hash=$2
            UNION ALL
            SELECT a.depth+1, t.hash, t.entries FROM ancestors a
-           JOIN flow_trees t ON t.repo=$1 AND t.hash = a.entries->($3::text[])[a.depth]->>'Dir'
+           CROSS JOIN LATERAL (
+             SELECT hash, entries FROM flow_trees
+             WHERE repo=$1 AND hash=(a.entries->($3::text[])[a.depth]->>'Dir')
+             LIMIT 1
+           ) t
            WHERE a.depth < cardinality($3::text[])
          ) SELECT hash, entries FROM ancestors ORDER BY depth",
     )

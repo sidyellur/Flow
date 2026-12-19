@@ -164,6 +164,133 @@ class CliWorkflow(unittest.TestCase):
         self.assertEqual((task / "build/output").read_text(), "private")
         self.assertIn(b"local edits at src/work", self.flow(task, "sync", success=False))
 
+    def test_switch_sparse_and_full_views_protects_local_ignore_file(self):
+        (self.tree / ".flowignore").write_text("cache/\n")
+        (self.tree / "src").mkdir()
+        (self.tree / "src/file").write_bytes(b"tracked")
+        (self.tree / "src2").write_bytes(b"other")
+        self.flow(self.tree, "save", "full view")
+        self.flow(self.tree, "submit")
+        full = json.loads(self.flow(self.tree, "--json", "status"))["workspace"]["name"]
+        sparse = json.loads(self.flow(self.root, "--json", "open", self.repo,
+                                      "partial", "--sparse", "src"))["name"]
+        task = self.root / "partial"
+        local = task / ".flowignore"
+        local.write_text("build/\n")
+        self.assertIn(b"move ignored file", self.flow(task, "switch", full, success=False))
+        self.assertEqual(local.read_text(), "build/\n")
+        self.assertFalse((task / "src2").exists())
+        local.unlink()
+        self.flow(task, "switch", full)
+        self.assertEqual(local.read_text(), "cache/\n")
+        self.assertEqual((task / "src2").read_bytes(), b"other")
+        self.flow(task, "switch", sparse)
+        self.assertFalse(local.exists())
+        self.assertFalse((task / "src2").exists())
+        self.assertEqual((task / "src/file").read_bytes(), b"tracked")
+
+    def test_hybrid_sparse_guard_tracks_destination_workspace(self):
+        self.flow(self.root, "open", self.repo, "partial", "--hybrid",
+                  "--workspace", "scoped", "--sparse", "src")
+        task = self.root / "partial"
+        self.flow(task, "start", "elsewhere")
+        outside = task / "src2"
+        outside.write_bytes(b"other")
+        revision = json.loads(self.flow(task, "--json", "save", "other workspace"))["id"]
+        self.flow(task, "switch", "default")
+        self.assertFalse(outside.exists())
+        for action in ("restore", "merge"):
+            self.assertIn(b"outside your sparse selection",
+                          self.flow(task, action, revision, success=False))
+            self.assertFalse(outside.exists())
+            self.assertEqual(json.loads(self.flow(task, "--json", "diff")), [])
+        self.flow(task, "switch", "elsewhere")
+        self.assertEqual(outside.read_bytes(), b"other")
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and "FLOW_NO_MONITOR" not in os.environ,
+                         "requires Linux monitor support")
+    def test_hybrid_sparse_monitor_checks_outside_files_before_saving(self):
+        import select
+        if __package__:
+            from .monitor_workers import adopt_workers, reap_worker
+        else:
+            from monitor_workers import adopt_workers, reap_worker
+
+        adopt_workers(self)
+        (self.tree / "src").mkdir()
+        (self.tree / "src/file").write_bytes(b"original")
+        self.flow(self.tree, "save", "seed")
+        self.flow(self.tree, "submit")
+        self.flow(self.root, "open", self.repo, "partial", "--hybrid",
+                  "--workspace", "watched", "--sparse", "src")
+        task = self.root / "partial"
+        info = json.loads(self.flow(task, "--json", "monitor", "start"))
+        worker = os.pidfd_open(info["pid"])
+        try:
+            (task / "src/file").write_bytes(b"edited")
+            self.flow(task, "save", "in scope")
+            scans = json.loads(self.flow(task, "--json", "monitor", "status"))
+            self.assertGreater(scans["fast_scans"], info["fast_scans"])
+            (task / "src2").write_bytes(b"outside")
+            for command in (("save", "outside"), ("status",), ("diff",), ("status", "--verify")):
+                self.assertIn(b"outside your sparse selection",
+                              self.flow(task, *command, success=False))
+            (task / ".flowignore").write_text("src2\n")
+            self.assertEqual(json.loads(self.flow(task, "--json", "diff")), [])
+            (task / "src/file").write_bytes(b"latest")
+            saved = json.loads(self.flow(task, "--json", "save", "local rules"))["id"]
+            self.assertEqual(set(json.loads(self.flow(task, "--json", "show", saved))["changes"]),
+                             {"src/file"})
+        finally:
+            self.flow(task, "monitor", "stop")
+            select.select([worker], [], [], 3)
+            reap_worker(worker)
+            os.close(worker)
+
+    @unittest.skipUnless(os.name == "posix", "requires Unix executable bits and symlinks")
+    def test_server_checkout_preserves_mode_changes_and_reads_link_text(self):
+        program = self.tree / "run"
+        program.write_text("private program contents\n")
+        program.chmod(0o644)
+        self.flow(self.tree, "save", "Plain file")
+        program.chmod(0o755)
+        alias = self.tree / "alias"
+        alias.symlink_to("run")
+        diff = self.flow(self.tree, "diff")
+        self.assertIn(b"100644 -> 100755", diff)
+        self.assertIn(b"120000", diff)
+        self.assertNotIn(b"private program contents", diff)
+        saved = json.loads(self.flow(self.tree, "--json", "save", "Make executable"))["id"]
+        self.flow(self.tree, "submit")
+        self.assertEqual(self.flow(self.tree, "show", saved, "alias"), b"run")
+
+        self.flow(self.root, "open", self.repo, "fresh")
+        fresh = self.root / "fresh"
+        self.assertEqual((fresh / "run").read_bytes(), program.read_bytes())
+        self.assertTrue((fresh / "run").stat().st_mode & 0o100)
+        self.assertEqual(os.readlink(fresh / "alias"), "run")
+        self.assertEqual(json.loads(self.flow(fresh, "--json", "diff")), [])
+
+        (fresh / "alias").unlink()
+        (fresh / "alias").symlink_to("missing")
+        diff = json.loads(self.flow(fresh, "--json", "diff"))
+        self.assertEqual([entry["path"] for entry in diff], ["alias"])
+        self.assertIn("-run", diff[0]["patch"])
+        self.assertIn("+missing", diff[0]["patch"])
+        self.flow(fresh, "save", "Retarget dangling link")
+        self.flow(fresh, "submit")
+        self.flow(self.tree, "sync")
+        self.assertEqual(os.readlink(alias), "missing")
+
+    @unittest.skipUnless(os.name == "posix", "requires symlinks")
+    def test_server_scan_rejects_composed_symlink_escape(self):
+        (self.tree / "d").mkdir()
+        (self.tree / "d/link").symlink_to("..")
+        (self.tree / "escape").symlink_to("d/link/../outside")
+        for command in (("diff",), ("status",), ("save", "unsafe")):
+            self.assertIn(b"escapes", self.flow(self.tree, *command, success=False))
+        self.assertEqual(os.readlink(self.tree / "escape"), "d/link/../outside")
+
     def test_ignore_new_files_but_preserve_tracked_edits(self):
         tracked = self.tree / "tracked"
         tracked.write_text("initial")
@@ -313,6 +440,47 @@ class ApiWorkflow(unittest.TestCase):
     def tree(self, rev):
         return self.api("GET", "/tree?at=" + rev)
 
+    def test_checkpoint_origin_is_bound_to_server_revision_across_retry_and_recreation(self):
+        local_id = "ab" * 32
+        data = self.save_request("task", self.workspace("task"), {"file": self.blob(b"one")})
+        data["checkpoint"] = {"local_id": local_id, "task": "Documentation"}
+        revision = self.api("POST", "/changesets", data)["id"]
+        self.assertEqual(str(uuid.UUID(revision)), revision)
+        self.assertEqual(self.api("POST", "/changesets", data), {"id": revision})
+        changed = data | {"checkpoint": data["checkpoint"] | {"task": "Other task"}}
+        self.assertEqual(self.api("POST", "/changesets", changed, expected=[409])["code"],
+                         "key_reused")
+        self.api("GET", "/changesets/" + local_id, expected=[404])
+        self.assertNotIn("checkpoint", self.api("GET", "/changesets/" + self.initial))
+        self.api("DELETE", "/workspaces/task?head=" + revision)
+        # A different save may claim the same client hash. Only the UUID identifies a revision.
+        data = self.save_request("task", self.workspace("task"), {"file": self.blob(b"two")})
+        data["checkpoint"] = {"local_id": local_id, "task": "Second checkout"}
+        other = self.api("POST", "/changesets", data)["id"]
+        self.assertNotEqual(revision, other)
+        self.api("POST", "/rebuild")
+        for saved, task in [(revision, "Documentation"), (other, "Second checkout")]:
+            details = self.api("GET", "/changesets/" + saved)
+            self.assertEqual(details["commit"]["id"], saved)
+            self.assertEqual(details["checkpoint"], {
+                "repo": self.prefix.split("/")[-1], "revision": saved, "local_id": local_id,
+                "workspace": "task", "owner": "admin", "author": "admin", "task": task,
+                "base": self.initial,
+            })
+
+    def test_invalid_checkpoint_metadata_cannot_create_a_revision_or_reserve_a_key(self):
+        data = self.save_request("task", self.workspace("task"), {"file": self.blob(b"bytes")})
+        origin = {"local_id": "a" * 64, "task": "Write docs"}
+        for fields in ({"local_id": "A" * 64}, {"local_id": "a" * 63}, {"local_id": "g" * 64},
+                       {"task": " "}, {"task": "bad\nline"}, {"task": "é" * 129},
+                       {"author": "spoofed"}, {"owner": "spoofed"}, {"base": self.initial}):
+            with self.subTest(fields=fields):
+                self.api("POST", "/changesets", data | {"checkpoint": origin | fields},
+                         expected=[400, 422])
+        self.assertEqual(self.api("GET", "/workspaces/task")["head"], self.initial)
+        revision = self.api("POST", "/changesets", data)["id"]
+        self.assertNotIn("checkpoint", self.api("GET", "/changesets/" + revision))
+
     def test_redundant_edits_cannot_overwrite_concurrent_changes(self):
         original = self.blob(b"old")
         updated = self.blob(b"new")
@@ -460,6 +628,38 @@ class ApiWorkflow(unittest.TestCase):
             self.assertEqual([entry["id"] for entry in history], chain[::-1][:limit])
         history = self.api("GET", f"/history?at={head}&path=rare&limit=1")
         self.assertEqual([entry["id"] for entry in history], [chain[1]])
+
+    def test_direct_forks_and_resubmissions_through_either_parent(self):
+        seed = self.save("seed", self.workspace("seed"), {"seed": self.blob(b"seed")})
+        self.submit("seed", seed)
+        for name in ("a", "b"):
+            self.api("POST", "/workspaces", {"name": name, "branch": "main", "at": seed})
+        left = self.save("a", seed, {"left": self.blob(b"a")})
+        right = self.save("b", seed, {"right": self.blob(b"b")})
+        self.assertEqual(self.submit("a", left), left)
+        joined = self.submit("b", right)
+        details = self.api("GET", "/changesets/" + joined)
+        self.assertEqual(details["commit"]["parents"], [left, right])
+        self.assertEqual(self.tree(joined), self.tree(left) | self.tree(right))
+        # Fresh request keys exercise ancestry, not receipt replay.
+        self.assertEqual(self.submit("a", left), joined)
+        self.assertEqual(self.submit("b", right), joined)
+
+    def test_explicit_non_tip_and_cross_branch_bases_are_not_assumed_reachable(self):
+        for name in ("explicit", "cross"):
+            own = self.save(name, self.workspace(name), {name: self.blob(name.encode())})
+            branch = "main"
+            if name == "cross":
+                branch = "side"
+                self.api("POST", "/branches", {"name": branch, "at": own})
+            task = "task-" + name
+            self.api("POST", "/workspaces", {"name": task, "branch": branch, "at": own})
+            child = self.save(task, own, {task: self.blob(task.encode())})
+            # Submitting onto main must also include the unpublished parent.
+            dest = self.head()
+            head = self.submit(task, child)
+            self.assertEqual(self.tree(head), self.tree(dest) | self.tree(child))
+            self.assertEqual(head, child)
 
     def test_criss_cross_history_joins_only_identical_trees(self):
         # A and B have common parent R. Each workspace now merges the other

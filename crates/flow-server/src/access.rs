@@ -16,6 +16,8 @@ pub struct Actor {
     pub name: String,
     role: String,
     actor_type: String,
+    owner_name: Option<String>,
+    digest: blake3::Hash,
 }
 impl Actor {
     pub fn write(&self) -> Result<()> {
@@ -38,6 +40,35 @@ impl Actor {
             Ok(())
         } else {
             self.admin()
+        }
+    }
+    // Serialize delegation with owner revocation and rotation. Recheck the
+    // credential under the lock in case it changed while the body was read.
+    async fn can_delegate(&self, db: &mut PgConnection, role: &str) -> Result<()> {
+        if self.kind() != "human" {
+            return Err(Error::forbidden());
+        }
+        if self.name != "admin" {
+            let current: String = sqlx::query_scalar(
+                "SELECT role FROM members WHERE repo=$1 AND name=$2 AND token_hash=$3 FOR SHARE",
+            )
+            .bind(&self.repo)
+            .bind(&self.name)
+            .bind(self.digest.as_bytes().as_slice())
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(Error::forbidden)?;
+            if current == "reader" && role != "reader" {
+                return Err(Error::forbidden());
+            }
+        }
+        Ok(())
+    }
+    pub fn human_owner(&self) -> Option<&str> {
+        if self.kind() == "human" {
+            Some(&self.name)
+        } else {
+            self.owner_name.as_deref()
         }
     }
     pub fn kind(&self) -> &str {
@@ -79,10 +110,12 @@ impl FromRequestParts<App> for Actor {
                 name: "admin".into(),
                 role: "admin".into(),
                 actor_type: "human".into(),
+                owner_name: None,
+                digest,
             });
         }
-        let (name, role, actor_type) = sqlx::query_as(
-            "SELECT name,role,actor_type FROM members WHERE repo=$1 AND token_hash=$2",
+        let (name, role, actor_type, owner_name) = sqlx::query_as(
+            "SELECT name,role,actor_type,owner_name FROM member_access WHERE repo=$1 AND token_hash=$2 AND active",
         )
         .bind(&repo)
         .bind(digest.as_bytes().as_slice())
@@ -94,6 +127,8 @@ impl FromRequestParts<App> for Actor {
             name,
             role,
             actor_type,
+            owner_name,
+            digest,
         })
     }
 }
@@ -129,15 +164,15 @@ pub async fn set_policy(
     Ok(Json(p))
 }
 
-fn token_hash(app: &App, m: &Member) -> Result<Vec<u8>> {
-    validate_name(&m.name).map_err(Error::bad)?;
-    if m.name == "admin" || !matches!(m.role.as_str(), "reader" | "writer" | "admin") {
+fn token_hash(app: &App, name: &str, role: &str, token: &str) -> Result<Vec<u8>> {
+    validate_name(name).map_err(Error::bad)?;
+    if name == "admin" || !matches!(role, "reader" | "writer" | "admin") {
         return Err(Error::bad(
             "Use a non-reserved name and role reader, writer or admin",
         ));
     }
-    let digest = blake3::hash(m.token.as_bytes());
-    if !valid_token(&m.token) || digest == app.admin {
+    let digest = blake3::hash(token.as_bytes());
+    if !valid_token(token) || digest == app.admin {
         return Err(Error::bad(
             "Supply a unique 16–512 character token using visible ASCII",
         ));
@@ -150,7 +185,7 @@ pub async fn add_member(
     Body(m): Body<Member>,
 ) -> Result<Json<Revision>> {
     a.admin()?;
-    let hash = token_hash(&app, &m)?;
+    let hash = token_hash(&app, &m.name, &m.role, &m.token)?;
     let kind = m.actor_type.as_deref().unwrap_or("agent");
     if !matches!(kind, "human" | "agent") || (m.role == "admin" && kind != "human") {
         return Err(Error::bad(
@@ -177,7 +212,7 @@ pub async fn rotate(
     if name != m.name {
         return Err(Error::bad("Member name mismatch"));
     }
-    let hash = token_hash(&app, &m)?;
+    let hash = token_hash(&app, &m.name, &m.role, &m.token)?;
     // Never let a rotation inherit an agent's workspaces and receipts as a human.
     let kind: String =
         sqlx::query_scalar("SELECT actor_type FROM members WHERE repo=$1 AND name=$2")
@@ -192,7 +227,9 @@ pub async fn rotate(
         return Err(Error::bad("Only humans can administer a repository."));
     }
     sqlx::query(
-        "UPDATE members SET role=$3,token_hash=$4 WHERE repo=$1 AND name=$2 RETURNING name",
+        "UPDATE members SET role=$3,token_hash=$4,
+            expires_at=CASE WHEN owner_name IS NOT NULL THEN clock_timestamp()+interval '24 hours' END
+         WHERE repo=$1 AND name=$2 RETURNING name",
     )
     .bind(a.repo)
     .bind(&name)
@@ -209,10 +246,102 @@ pub async fn revoke(
 ) -> Result<Json<Revision>> {
     a.admin()?;
     // Reserve the name so a later registration cannot inherit the workspace or receipts.
+    let mut tx = app.pool.begin().await?;
     sqlx::query("UPDATE members SET token_hash=NULL WHERE repo=$1 AND name=$2 RETURNING name")
-        .bind(a.repo)
+        .bind(&a.repo)
         .bind(&name)
-        .fetch_one(&app.pool)
+        .fetch_one(&mut *tx)
         .await?;
+    // Rotating a revoked human's credential later must never revive old tokens.
+    sqlx::query("UPDATE members SET token_hash=NULL WHERE repo=$1 AND owner_name=$2")
+        .bind(&a.repo)
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(Revision { id: name }))
+}
+
+pub async fn delegate(
+    a: Actor,
+    State(app): State<App>,
+    Body(input): Body<DelegateAgent>,
+) -> Result<Json<Agent>> {
+    if !matches!(input.role.as_str(), "reader" | "writer") {
+        return Err(Error::bad("Use role reader or writer"));
+    }
+    let ttl = input.ttl_seconds.unwrap_or(86_400);
+    if !(1..=2_592_000).contains(&ttl) {
+        return Err(Error::bad(
+            "Use a credential lifetime between 1 and 2592000 seconds",
+        ));
+    }
+    let hash = token_hash(&app, &input.name, &input.role, &input.token)?;
+    let mut tx = app.pool.begin().await?;
+    a.can_delegate(&mut tx, &input.role).await?;
+    let expires_at = sqlx::query_scalar(
+        "INSERT INTO members(repo,name,role,token_hash,actor_type,owner_name,expires_at)
+         VALUES($1,$2,$3,$4,'agent',$5,clock_timestamp()+$6::integer * interval '1 second')
+         RETURNING ceil(extract(epoch FROM expires_at))::bigint",
+    )
+    .bind(&a.repo)
+    .bind(&input.name)
+    .bind(&input.role)
+    .bind(hash)
+    .bind(&a.name)
+    .bind(ttl as i32)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Agent {
+        name: input.name,
+        owner: Some(a.name),
+        role: input.role,
+        active: true,
+        expires_at: Some(expires_at),
+    }))
+}
+
+pub async fn agents(a: Actor, State(app): State<App>) -> Result<Json<Vec<Agent>>> {
+    let agents = sqlx::query_as(
+        "SELECT name,owner_name,role,active,ceil(extract(epoch FROM expires_at))::bigint FROM member_access
+         WHERE repo=$1 AND actor_type='agent' ORDER BY name",
+    )
+    .bind(&a.repo)
+    .fetch_all(&app.pool)
+    .await?
+    .into_iter()
+    .map(|(name, owner, role, active, expires_at)| Agent {
+        name,
+        owner,
+        role,
+        active,
+        expires_at,
+    })
+    .collect();
+    Ok(Json(agents))
+}
+
+pub async fn revoke_agent(
+    a: Actor,
+    State(app): State<App>,
+    Path((_, name)): Path<(String, String)>,
+) -> Result<Json<Revision>> {
+    if a.kind() != "human" {
+        return Err(Error::forbidden());
+    }
+    let revoked = sqlx::query(
+        "UPDATE members SET token_hash=NULL WHERE repo=$1 AND name=$2
+         AND actor_type='agent' AND (owner_name=$3 OR $4)",
+    )
+    .bind(&a.repo)
+    .bind(&name)
+    .bind(&a.name)
+    .bind(a.admin().is_ok())
+    .execute(&app.pool)
+    .await?;
+    if revoked.rows_affected() == 0 {
+        return Err(Error::forbidden());
+    }
     Ok(Json(Revision { id: name }))
 }

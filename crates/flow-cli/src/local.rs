@@ -18,7 +18,7 @@ use tempfile::NamedTempFile;
 use crate::{
     server,
     tree::{self, Manifest},
-    Cli,
+    working, Cli,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +48,25 @@ pub fn retry_key(prefix: &str, input: &impl Serialize) -> Result<String> {
         "{prefix}-{}",
         tree::digest(&serde_json::to_vec(input)?)
     ))
+}
+
+/// A criss-cross history can have several best ancestors. Keep both heads
+/// usable for inspection and workspace creation without inventing a base.
+pub fn common_base(api: &Repository, head: &str, target: &str) -> Result<Option<String>> {
+    if head == target {
+        return Ok(Some(target.to_owned()));
+    }
+    match api.merge_base(head, target) {
+        Ok(revision) => Ok(Some(revision.id)),
+        Err(err)
+            if err
+                .downcast_ref::<ApiError>()
+                .is_some_and(|api| api.detail.code == "ambiguous_base") =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn lock(meta: &Path) -> Result<File> {
@@ -109,8 +128,12 @@ impl Local {
             state.server == server(),
             "FLOW_URL differs from this checkout. Use the original server or open a new checkout."
         );
-        for path in state.files.keys() {
+        for path in state.files.keys().chain(state.restored.keys()) {
             flow_core::validate_path(path).map_err(anyhow::Error::msg)?;
+            ensure!(
+                working::selected(path, &state.workspace.paths),
+                "unexpected path outside sparse selection: {path}"
+            );
         }
         Ok(Self {
             root: root.to_owned(),
@@ -229,29 +252,38 @@ impl Local {
         let ws = &self.state.workspace;
         let files = self.scan()?;
         let mut changes = Patch::new();
-        let mut available: BTreeSet<_> = self.state.files.values().collect();
+        // File modes describe the tree, while downloads and uploads use the
+        // content ID alone. A chmod can reuse the original object.
+        let mut available = self
+            .state
+            .files
+            .values()
+            .map(|id| tree::entry(id).map(|entry| entry.hash))
+            .collect::<Result<BTreeSet<_>>>()?;
         for path in tree::changed(&self.state.files, &files) {
-            let hash = files.get(path);
-            if let Some(id) = hash {
-                if available.insert(id) {
-                    let data = fs::read(self.root.join(path))?;
+            let value = files.get(path);
+            if let Some(id) = value {
+                let entry = tree::entry(id)?;
+                if available.insert(entry.hash.clone()) {
+                    let data = working::read(&self.root, path)?;
                     ensure!(
-                        tree::digest(&data) == *id,
+                        tree::digest(&data) == entry.hash,
                         "{path} changed during save. Retry."
                     );
                     ensure!(
-                        api.upload(data)?.hash == *id,
+                        api.upload(data)?.hash == entry.hash,
                         "server blob mismatch for {path}. Check server storage."
                     );
                 }
             }
-            changes.insert(path.into(), hash.cloned());
+            changes.insert(path.into(), value.cloned());
         }
         ensure!(
             !changes.is_empty(),
             "no local edits to save. Run 'flow status'."
         );
         let mut request = Save {
+            checkpoint: None,
             workspace: ws.name.clone(),
             message: message.into(),
             changes,
@@ -278,37 +310,40 @@ impl Local {
             "Workspace {} at {}\nTarget {} at {}\n",
             ws.name, ws.head, ws.branch, target
         );
-        let base = if target == ws.head {
-            target.clone()
-        } else {
-            api.merge_base(&ws.head, &target)?.id
-        };
+        let base = common_base(api, &ws.head, &target)?;
         let mut overlap = BTreeSet::new();
-        let behind = if target == base {
-            0
-        } else {
-            let upstream = api.diff(&base, &target)?;
-            overlap.extend(
-                paths
-                    .iter()
-                    .filter(|p| upstream.contains_key(**p))
-                    .map(|p| p.to_string()),
-            );
-            if base != ws.head {
+        let behind = match base.as_deref() {
+            None => None,
+            Some(id) if id == target => Some(0),
+            Some(id) => {
+                let upstream = api.diff(id, &target)?;
                 overlap.extend(
-                    api.diff(&base, &ws.head)?
-                        .into_iter()
-                        .filter(|(path, hash)| {
-                            upstream.get(path).is_some_and(|other| other != hash)
-                        })
-                        .map(|(path, _)| path),
+                    paths
+                        .iter()
+                        .filter(|p| upstream.contains_key(**p))
+                        .map(|p| p.to_string()),
                 );
+                if id != ws.head {
+                    overlap.extend(
+                        api.diff(id, &ws.head)?
+                            .into_iter()
+                            .filter(|(path, hash)| {
+                                upstream.get(path).is_some_and(|other| other != hash)
+                            })
+                            .map(|(path, _)| path),
+                    );
+                }
+                Some(upstream.len())
             }
-            upstream.len()
         };
-        output.push_str(&format!(
-            "{behind} changed paths on target since common base.\n"
-        ));
+        if let Some(count) = behind {
+            output.push_str(&format!(
+                "{count} changed paths on target since common base.\n"
+            ));
+        } else {
+            output.push_str(&flow_core::ErrorResponse::ambiguous_base().message);
+            output.push('\n');
+        }
         if !overlap.is_empty() {
             output.push_str("Possible overlap with target (merge may still succeed):\n");
             for path in &overlap {
@@ -319,9 +354,9 @@ impl Local {
         if remote.head != ws.head {
             output.push_str(&format!("Workspace now at {} on server. After saving local files elsewhere, run 'flow switch {}'.\n",remote.head,ws.name));
         }
-        let phase = if !self.state.conflicts.is_empty() {
+        let phase = if base.is_none() || !self.state.conflicts.is_empty() {
             "conflict"
-        } else if base == ws.head {
+        } else if base.as_ref() == Some(&ws.head) {
             "integrated"
         } else if let Some(result) = self
             .state
@@ -369,13 +404,13 @@ impl Local {
         }
         if changes.is_empty() {
             output.push_str("\nNo local edits.");
-            if behind > 0 {
+            if behind.is_some_and(|count| count > 0) {
                 output.push_str(" Use 'flow sync' to pick up target edits.");
             }
         } else {
             output.push_str("\nUnsaved edits. Run 'flow save MESSAGE'.");
         }
-        cli.print(json!({"workspace":ws,"remote_head":remote.head,"target_head":target,"merge_base":base,
+        cli.print(json!({"workspace":ws,"remote_head":remote.head,"target_head":target,"merge_base":base,"ambiguous_base":base.is_none(),
              "target_changed_paths":behind,"overlaps":overlap,"status":phase,"local_changes":changes,"last_submission":self.state.outcome,"last_target":self.state.last_target,
              "conflicts":self.state.conflicts,"stale_review":stale}),output)
     }
@@ -387,12 +422,25 @@ impl Local {
         for path in tree::changed(&self.state.files, &files) {
             let before = self.state.files.get(path);
             let after = files.get(path);
-            let a = before
-                .map(|id| api.blob(id))
-                .transpose()?
-                .unwrap_or_default();
-            let b = if after.is_some() {
-                fs::read(self.root.join(path))?
+            let old = before.map(|id| tree::entry(id)).transpose()?;
+            let new = after.map(|id| tree::entry(id)).transpose()?;
+            let a = if let Some(entry) = &old {
+                let bytes = api.blob(&entry.hash)?;
+                ensure!(
+                    tree::digest(&bytes) == entry.hash,
+                    "server blob mismatch for {path}"
+                );
+                bytes
+            } else {
+                Vec::new()
+            };
+            let b = if let Some(entry) = &new {
+                let bytes = working::read(&self.root, path)?;
+                ensure!(
+                    tree::digest(&bytes) == entry.hash,
+                    "{path} changed during diff. Retry."
+                );
+                bytes
             } else {
                 Vec::new()
             };
@@ -411,7 +459,11 @@ impl Local {
                 }
                 _ => "Binary or large file\n".to_string(),
             };
-            output.push_str(&format!("{action} {path}\n{patch}"));
+            output.push_str(&format!(
+                "{action} {path}  {:06o} -> {:06o}\n{patch}",
+                old.map_or(0, |e| e.mode),
+                new.map_or(0, |e| e.mode),
+            ));
             changes.push(json!({"path":path,"from":before,"to":after,"patch":patch}));
         }
         if changes.is_empty() {
