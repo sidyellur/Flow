@@ -9,6 +9,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -92,7 +96,13 @@ pub struct Operation {
     pub state: State,
 }
 
+mod pack;
+
 pub struct Store {
+    packs: pack::Packs,
+    // At most one snapshot, verified under the current repository lock.
+    // Used only to avoid decompressing identical chunks again on save.
+    verified_chunks: Mutex<BTreeSet<String>>,
     pub root: PathBuf,
     pub state: State,
     meta: PathBuf,
@@ -105,8 +115,11 @@ fn now() -> Result<i64> {
 }
 
 fn is_hex(id: &str) -> bool {
-    id.bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    // Fixed-size object IDs are overwhelmingly valid. Avoid branching
+    // on each digit and let the compiler check whole runs at once.
+    id.bytes().fold(true, |ok, b| {
+        ok & (b.is_ascii_digit() | (b'a'..=b'f').contains(&b))
+    })
 }
 
 pub fn validate_hash(id: &str) -> Result<()> {
@@ -124,6 +137,7 @@ fn validate_name(path: &str) -> Result<()> {
 }
 
 pub fn validate_tree(tree: &Tree) -> Result<()> {
+    let mut previous = "";
     for (path, entry) in tree {
         validate_name(path)?;
         validate_hash(&entry.hash)?;
@@ -132,11 +146,16 @@ pub fn validate_tree(tree: &Tree) -> Result<()> {
             "unsupported mode at {path}"
         );
         for (index, _) in path.match_indices('/') {
+            // A common directory prefix was checked on its first entry.
+            if previous.starts_with(&path[..=index]) {
+                continue;
+            }
             ensure!(
                 !tree.contains_key(&path[..index]),
                 "file and directory overlap at {path}"
             );
         }
+        previous = path;
     }
     Ok(())
 }
@@ -247,6 +266,8 @@ impl Store {
             root,
             meta,
             _lock: guard,
+            packs: Default::default(),
+            verified_chunks: Default::default(),
             head: String::new(),
             state: State {
                 active: "default".into(),
@@ -292,6 +313,8 @@ impl Store {
             root,
             meta,
             _lock: guard,
+            packs: Default::default(),
+            verified_chunks: Default::default(),
             head: String::new(),
             state: State {
                 active: String::new(),
@@ -353,7 +376,8 @@ impl Store {
     fn check_links<'a>(&self, kind: &str, ids: impl Iterator<Item = &'a String>) -> Result<()> {
         let root = self.kind_dir(kind)?;
         let mut previous = None;
-        for id in ids.collect::<BTreeSet<_>>() {
+        let loose = self.unpacked_ids(kind, ids)?;
+        for id in loose {
             validate_hash(id)?;
             let shard = &id[..2];
             if previous != Some(shard) {
@@ -366,6 +390,14 @@ impl Store {
     }
 
     pub fn objects(&self, kind: &str) -> Result<Vec<String>> {
+        let mut ids = self.loose_objects(kind)?;
+        ids.extend(self.packed_ids(kind)?);
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn loose_objects(&self, kind: &str) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         for item in fs::read_dir(self.kind_dir(kind)?)? {
             let item = item?;
@@ -396,10 +428,29 @@ impl Store {
     }
 
     fn read_object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
-        self.read_limited(kind, id, limit(kind))
+        validate_hash(id)?;
+        let max = limit(kind);
+        match self.packed_object(kind, id, max)? {
+            Some(bytes) => Ok(bytes),
+            None => self.read_loose(kind, id, max),
+        }
     }
 
-    fn read_limited(&self, kind: &str, id: &str, max: usize) -> Result<Vec<u8>> {
+    // Snapshot chunks are normally loose. Inspecting a new snapshot
+    // should not load the entire catalog of historical packed blobs.
+    fn read_snapshot(&self, id: &str, max: usize) -> Result<Vec<u8>> {
+        match self.read_loose("blobs", id, max) {
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+            {
+                self.packed_object("blobs", id, max)?.ok_or(e)
+            }
+            result => result,
+        }
+    }
+
+    fn read_loose(&self, kind: &str, id: &str, max: usize) -> Result<Vec<u8>> {
         let path = self.path(kind, id, false)?;
         regular(&path)?;
         let mut bytes = Vec::new();
@@ -420,6 +471,9 @@ impl Store {
             "{kind} object exceeds size limit"
         );
         let id = blake3::hash(bytes).to_hex().to_string();
+        if self.packed_object(kind, &id, limit(kind))?.is_some() {
+            return Ok(id);
+        }
         let path = self.path(kind, &id, true)?;
         if path.try_exists()? {
             self.read_object(kind, &id)?;
@@ -444,6 +498,15 @@ impl Store {
         }
         sync(path.parent().unwrap())?;
         Ok(id)
+    }
+
+    /// Maintain the original portable backup format even when a source
+    /// blob shares a zstd frame with other files in a local pack.
+    pub fn archive_object(&self, kind: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        validate_hash(id)?;
+        self.packed_object(kind, id, limit(kind))?
+            .map(|data| Ok(zstd::bulk::compress(&data, 3)?))
+            .transpose()
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
@@ -473,6 +536,7 @@ impl Store {
     // An edit changes one chunk. Adding or removing a file usually changes one
     // or two chunks without shifting the entire remainder of the manifest.
     fn write_tree(&self, tree: &Tree) -> Result<Snapshot> {
+        let verified = std::mem::take(&mut *self.verified_chunks.lock().unwrap());
         let mut ids = Vec::new();
         let mut chunk = Vec::new();
         let mut total = 0;
@@ -488,10 +552,18 @@ impl Store {
                     bytes.len() <= CHUNK_BYTES && total <= MAX_METADATA && ids.len() < MAX_CHUNKS,
                     "snapshot exceeds metadata limits"
                 );
-                ids.push(self.put_blob(&bytes)?);
+                let digest = blake3::hash(&bytes).to_hex();
+                if verified.contains(digest.as_str()) {
+                    ids.push(digest.to_string());
+                } else {
+                    ids.push(self.put_blob(&bytes)?);
+                }
                 chunk.clear();
             }
         }
+        // Confirm that every reused chunk still has storage before
+        // publishing a reference, just as we do for unchanged file IDs.
+        self.check_links("blobs", ids.iter().filter(|id| verified.contains(*id)))?;
         Ok(match ids.len() {
             0 => Snapshot::Empty,
             1 => Snapshot::Single(ids.pop().unwrap()),
@@ -505,7 +577,7 @@ impl Store {
             Snapshot::Single(id) => vec![id],
             Snapshot::Index(id) => {
                 let ids: Vec<String> =
-                    serde_json::from_slice(&self.read_limited("blobs", &id, INDEX_BYTES)?)?;
+                    serde_json::from_slice(&self.read_snapshot(&id, INDEX_BYTES)?)?;
                 ensure!(
                     (2..=MAX_CHUNKS).contains(&ids.len()),
                     "invalid snapshot chunk count"
@@ -513,24 +585,56 @@ impl Store {
                 ids
             }
         };
-        let mut tree = Tree::new();
-        let mut budget = MAX_METADATA;
-        for id in ids {
-            let bytes = self.read_limited("blobs", &id, CHUNK_BYTES.min(budget))?;
-            budget -= bytes.len();
-            let chunk: Vec<(String, Entry)> = serde_json::from_slice(&bytes)?;
-            ensure!(
-                (1..=CHUNK_ENTRIES).contains(&chunk.len()),
-                "invalid snapshot chunk"
-            );
-            for (path, entry) in chunk {
-                if let Some((previous, _)) = tree.last_key_value() {
-                    ensure!(previous < &path, "duplicate or out-of-order snapshot path");
-                }
-                tree.insert(path, entry);
+        // Independent chunks can be decoded in parallel. Charge against
+        // one shared limit *before* allocating entries, even for a corrupt
+        // index. Group contiguous slices to preserve global path order.
+        let used = AtomicUsize::new(0);
+        let decode = |group: &[String]| -> Result<Vec<(String, Entry)>> {
+            let mut entries = Vec::new();
+            for id in group {
+                let remaining = MAX_METADATA.saturating_sub(used.load(Ordering::Relaxed));
+                let bytes = self.read_snapshot(id, CHUNK_BYTES.min(remaining))?;
+                ensure!(
+                    used.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len() <= MAX_METADATA,
+                    "snapshot exceeds metadata limits"
+                );
+                let chunk: Vec<(String, Entry)> = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    (1..=CHUNK_ENTRIES).contains(&chunk.len()),
+                    "invalid snapshot chunk"
+                );
+                entries.extend(chunk);
             }
-        }
+            Ok(entries)
+        };
+        let entries = if ids.len() < 8 {
+            decode(&ids)?
+        } else {
+            std::thread::scope(|scope| -> Result<_> {
+                let mut groups = ids.chunks(ids.len().div_ceil(4));
+                let first = groups.next().unwrap();
+                let jobs: Vec<_> = groups
+                    .map(|group| scope.spawn(move || decode(group)))
+                    .collect();
+                let mut entries = decode(first)?;
+                for job in jobs {
+                    entries.extend(
+                        job.join()
+                            .map_err(|_| anyhow::anyhow!("snapshot reader failed"))??,
+                    );
+                }
+                Ok(entries)
+            })?
+        };
+        // Reject duplicates before the map can silently coalesce them.
+        // Bulk construction avoids one tree traversal per sorted path.
+        ensure!(
+            entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "duplicate or out-of-order snapshot path"
+        );
+        let tree = entries.into_iter().collect();
         validate_tree(&tree)?;
+        *self.verified_chunks.lock().unwrap() = ids.into_iter().collect();
         Ok(tree)
     }
 
@@ -787,6 +891,35 @@ mod tests {
     }
 
     #[test]
+    fn parallel_snapshot_reads_reject_interleaved_and_missing_chunks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::init(dir.path())?;
+        let entry = Entry {
+            hash: db.put_blob(b"content")?,
+            mode: REGULAR,
+        };
+        let tree: Tree = (0..9000)
+            .map(|i| (format!("src/file-{i:05}"), entry.clone()))
+            .collect();
+        let Snapshot::Index(index) = db.write_tree(&tree)? else {
+            panic!("expected chunked snapshot");
+        };
+        assert_eq!(db.read_tree(Snapshot::Index(index.clone()))?, tree);
+        let mut ids: Vec<String> = serde_json::from_slice(&db.blob(&index)?)?;
+        assert!(ids.len() >= 9);
+        // Misorder entire groups to check the boundary between workers.
+        let width = ids.len().div_ceil(4);
+        ids.rotate_left(width);
+        let bad = db.put_blob(&serde_json::to_vec(&ids)?)?;
+        assert!(db.read_tree(Snapshot::Index(bad)).is_err());
+        // A cached ID alone must never let a save publish a missing chunk.
+        fs::remove_file(db.path("blobs", &ids[0], false)?)?;
+        assert!(db.write_tree(&tree).is_err());
+        assert!(db.read_tree(Snapshot::Index(index)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn malformed_chunk_indexes_fail_without_recursing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Store::init(dir.path())?;
@@ -872,6 +1005,12 @@ mod tests {
         }
         let nested = Tree::from([("a".into(), item.clone()), ("a/b".into(), item.clone())]);
         assert!(validate_tree(&nested).is_err());
+        let nonadjacent = Tree::from([
+            ("a".into(), item.clone()),
+            ("a-".into(), item.clone()),
+            ("a/b".into(), item.clone()),
+        ]);
+        assert!(validate_tree(&nonadjacent).is_err());
         for invalid in [
             Entry {
                 hash: "A".repeat(64),

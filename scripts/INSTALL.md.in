@@ -1,4 +1,4 @@
-# Flow 0.2.0 for Linux x86-64
+# Flow 0.3.0 for Linux x86-64
 
 Run this build on Linux x86-64 with glibc 2.34 or newer and libgcc. Keep your existing version history and backups during evaluation. You do not need Rust or Git to use the included binaries.
 

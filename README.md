@@ -26,7 +26,9 @@ flow history
 flow doctor
 ```
 
-**Flow 0.2.0 is experimental.** Keep your original history and independent backups while evaluating it. Local mode saves regular files, executable bits and safe relative symlinks. The online server stores regular file paths and bytes. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
+**Flow 0.3.0 is experimental.** Keep your original history and independent backups while evaluating it. Local mode saves regular files, executable bits and safe relative symlinks. The online server stores regular file paths and bytes. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
+
+Linux saves reuse unchanged tracked files when the index is safe to use. Large batches of new files go directly into compressed packs. Run `flow pack` to compact a local project manually. Once packed, use Flow 0.3 or later for that repository. See [compatibility and storage](docs/local.md#compact-a-local-project).
 
 ## Choose a workflow
 
@@ -35,6 +37,7 @@ flow doctor
 | Work offline in the current folder | `flow init`, then `flow save "Message"` |
 | Try a copy of a Git project | `flow import ./project ./project-flow` |
 | Export saved history to a new Git directory | `flow export --git ../project-git` |
+| Compact an existing local store | `flow pack` |
 | Verify and protect local history | `flow doctor`, `flow backup ../project.flowbackup` |
 | Recover into a fresh directory | `flow recover ../project.flowbackup ../restored` |
 | Recover a deleted workspace | `flow timeline`, `flow workspace recover NAME` |
@@ -169,7 +172,7 @@ Record the recovery project name and verify branch tips, historical revisions, a
 
 ## Build a portable release
 
-On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.2.0-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
+On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.3.0-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
 
 ## Development and verification
 

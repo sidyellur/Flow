@@ -5,12 +5,34 @@ use flow_core::{merge_bytes, Conflict};
 use flow_local::{Entry, Revision, Store, Tree, SYMLINK};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-pub fn changed<'a>(old: &'a Tree, new: &'a Tree) -> BTreeSet<&'a str> {
-    old.keys()
-        .chain(new.keys())
-        .filter(|p| old.get(*p) != new.get(*p))
-        .map(String::as_str)
-        .collect()
+pub fn changed<'a>(old: &'a Tree, new: &'a Tree) -> Vec<&'a str> {
+    use std::cmp::Ordering;
+    // Both trees are sorted. Walk each once instead of looking every key
+    // up in both trees, and allocate only for paths which actually changed.
+    let mut paths = Vec::new();
+    let mut left = old.iter().peekable();
+    let mut right = new.iter().peekable();
+    while let (Some(&(a, before)), Some(&(b, after))) = (left.peek(), right.peek()) {
+        match a.cmp(b) {
+            Ordering::Less => {
+                paths.push(a.as_str());
+                left.next();
+            }
+            Ordering::Greater => {
+                paths.push(b.as_str());
+                right.next();
+            }
+            Ordering::Equal => {
+                if before != after {
+                    paths.push(a.as_str());
+                }
+                left.next();
+                right.next();
+            }
+        }
+    }
+    paths.extend(left.chain(right).map(|(key, _)| key.as_str()));
+    paths
 }
 
 pub fn record(store: &Store, parents: Vec<String>, tree: Tree, message: &str) -> Result<String> {
