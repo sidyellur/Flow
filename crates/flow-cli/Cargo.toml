@@ -1,0 +1,21 @@
+[package]
+name = "flow-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "flow"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+diffy.workspace = true
+flow-client.workspace = true
+flow-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tempfile = "3"
