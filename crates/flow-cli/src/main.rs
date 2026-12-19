@@ -1,6 +1,9 @@
 //! Human and machine interfaces share the same authenticated client and state.
 mod local;
+mod offline;
+mod reconcile;
 mod tree;
+mod working;
 
 use std::{
     env, fs,
@@ -22,7 +25,7 @@ use uuid::Uuid;
     name = "flow",
     version,
     about = "Version control for people and agents",
-    after_help = "Set FLOW_TOKEN and optionally FLOW_URL (default http://127.0.0.1:3000)."
+    after_help = "Run 'flow init' to work offline here. Server mode uses FLOW_TOKEN and optionally FLOW_URL."
 )]
 struct Cli {
     /// Emit JSON to stdout on success, or to stderr on failure.
@@ -35,8 +38,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a repository and open it in a new or empty directory.
-    Init { repo: String, dir: Option<PathBuf> },
+    /// Initialize this directory offline. With REPO, create a server project.
+    Init {
+        repo: Option<String>,
+        dir: Option<PathBuf>,
+    },
     /// Open an existing project. The directory defaults to ./REPO.
     Open {
         repo: String,
@@ -101,7 +107,7 @@ enum Command {
     Switch { name: String },
     /// List workspaces.
     Workspaces,
-    /// Create, list, or remove remote workspaces.
+    /// Create, list, or remove workspaces.
     Workspace {
         #[command(subcommand)]
         action: WorkspaceCommand,
@@ -267,7 +273,11 @@ impl Cli {
     fn run(&self) -> Result<()> {
         use Command::*;
         match &self.command {
-            Init { repo, dir } => {
+            Init { repo: None, .. } => return offline::init(self),
+            Init {
+                repo: Some(repo),
+                dir,
+            } => {
                 return self.opened(
                     &dir.clone().unwrap_or_else(|| repo.into()),
                     repo,
@@ -293,6 +303,9 @@ impl Cli {
             _ => {}
         }
 
+        if let Some(root) = offline::find()? {
+            return offline::run(self, flow_local::Store::open(&root)?);
+        }
         let mut local = Local::find()?;
         let api = connect(&local.state.repo)?;
         let ws = local.state.workspace.clone();
