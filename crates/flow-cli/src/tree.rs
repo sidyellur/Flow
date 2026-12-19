@@ -180,21 +180,24 @@ fn check_directory(root: &Path, dir: &Path, old: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Recheck the current sparse view before and after downloading the target
+/// view. A root .flowignore can be local to the current checkout.
 /// Build the replacement before moving any files. Keep the originals if the
 /// final swaps fail (for example due to disk exhaustion or concurrent edits).
 pub fn checkout(
     root: &Path,
-    sparse: &[String],
+    old_sparse: &[String],
+    new_sparse: &[String],
     old: &Manifest,
     new: &Manifest,
     mut fetch: impl FnMut(&str, &str) -> Result<Vec<u8>>,
 ) -> Result<()> {
-    require_clean(root, old, &[])?;
+    require_clean(root, old, old_sparse)?;
 
     for path in new.keys() {
         validate_path(path).map_err(anyhow::Error::msg)?;
         ensure!(
-            selected(path, sparse),
+            selected(path, new_sparse),
             "unexpected path outside sparse selection: {path}"
         );
     }
@@ -220,7 +223,7 @@ pub fn checkout(
                 .write_all(&bytes)?;
         }
     }
-    require_clean(root, old, &[])?;
+    require_clean(root, old, old_sparse)?;
     // Ignored local files were deliberately absent from the scan. A changed
     // tree may now track one, or write underneath an ignored symlink.
     for path in &files {
@@ -319,7 +322,14 @@ mod tests {
     fn failed_fetch_keeps_original_files() {
         let (dir, old) = sample();
         let new = Manifest::from([("a".into(), digest(b"next")), ("b".into(), digest(b"oops"))]);
-        let result = checkout(dir.path(), &[], &old, &new, |_, _| Ok(b"next".to_vec()));
+        let result = checkout(
+            dir.path(),
+            &[],
+            &[],
+            &old,
+            &new,
+            |_, _| Ok(b"next".to_vec()),
+        );
         assert!(result.is_err());
         assert_eq!(scan(dir.path(), &[], &Manifest::new()).unwrap(), old);
     }
@@ -328,7 +338,7 @@ mod tests {
     fn concurrent_edit_during_download_cannot_be_overwritten() {
         let (dir, old) = sample();
         let new = Manifest::from([("a".into(), digest(b"next"))]);
-        let result = checkout(dir.path(), &[], &old, &new, |_, _| {
+        let result = checkout(dir.path(), &[], &[], &old, &new, |_, _| {
             fs::write(dir.path().join("a"), "edit")?;
             Ok(b"next".to_vec())
         });
@@ -342,10 +352,37 @@ mod tests {
         let new = Manifest::from([("src/sub".into(), digest(b"new"))]);
         let paths = ["src".into()];
         assert!(!selected("src2/sub", &paths));
-        checkout(dir.path(), &paths, &old, &new, |_, _| Ok(b"new".to_vec())).unwrap();
+        checkout(dir.path(), &[], &paths, &old, &new, |_, _| {
+            Ok(b"new".to_vec())
+        })
+        .unwrap();
         assert_eq!(scan(dir.path(), &[], &Manifest::new()).unwrap(), new);
         fs::write(dir.path().join("outside"), "new").unwrap();
         assert!(scan(dir.path(), &paths, &new).is_err());
+    }
+
+    #[test]
+    fn switching_views_checks_current_selection_and_protects_local_ignore_file() {
+        let (dir, old) = sample();
+        let root = dir.path();
+        let local = root.join(".flowignore");
+        fs::write(&local, b"build/\n").unwrap();
+        let sparse = ["a".into()];
+        let mut next = Manifest::from([("src/b".into(), digest(b"new"))]);
+        next.insert(".flowignore".into(), digest(b"new"));
+        let err =
+            checkout(root, &sparse, &[], &old, &next, |_, _| Ok(b"new".to_vec())).unwrap_err();
+        assert!(err.to_string().contains("move ignored file"));
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"original");
+        assert_eq!(fs::read(&local).unwrap(), b"build/\n");
+
+        next.remove(".flowignore");
+        checkout(root, &sparse, &["src".into()], &old, &next, |_, _| {
+            Ok(b"new".to_vec())
+        })
+        .unwrap();
+        assert_eq!(fs::read(root.join("src/b")).unwrap(), b"new");
+        assert_eq!(fs::read(&local).unwrap(), b"build/\n");
     }
 
     #[test]
@@ -360,7 +397,7 @@ mod tests {
         ] {
             let mut new = old.clone();
             new.insert(name.into(), digest(b"bad"));
-            assert!(checkout(dir.path(), &[], &old, &new, |_, _| panic!(
+            assert!(checkout(dir.path(), &[], &[], &old, &new, |_, _| panic!(
                 "unexpected fetch"
             ))
             .is_err());
@@ -398,7 +435,10 @@ mod tests {
         let (dir, old) = sample();
         fs::write(dir.path().join(".env"), b"private").unwrap();
         let new = Manifest::from([(".env".into(), digest(b"remote"))]);
-        assert!(checkout(dir.path(), &[], &old, &new, |_, _| Ok(b"remote".to_vec())).is_err());
+        assert!(checkout(dir.path(), &[], &[], &old, &new, |_, _| Ok(
+            b"remote".to_vec()
+        ))
+        .is_err());
         assert_eq!(fs::read(dir.path().join(".env")).unwrap(), b"private");
         assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"original");
     }
@@ -411,7 +451,10 @@ mod tests {
         fs::write(dir.path().join("src/.env"), b"private").unwrap();
         let old = scan(dir.path(), &[], &Manifest::new()).unwrap();
         let new = Manifest::from([("src".into(), digest(b"remote"))]);
-        assert!(checkout(dir.path(), &[], &old, &new, |_, _| Ok(b"remote".to_vec())).is_err());
+        assert!(checkout(dir.path(), &[], &[], &old, &new, |_, _| Ok(
+            b"remote".to_vec()
+        ))
+        .is_err());
         assert_eq!(scan(dir.path(), &[], &old).unwrap(), old);
         assert_eq!(fs::read(dir.path().join("src/.env")).unwrap(), b"private");
     }
@@ -422,7 +465,15 @@ mod tests {
         let (dir, old) = sample();
         let mut new = old.clone();
         new.insert("A".into(), digest(b"next"));
-        checkout(dir.path(), &[], &old, &new, |_, _| Ok(b"next".to_vec())).unwrap();
+        checkout(
+            dir.path(),
+            &[],
+            &[],
+            &old,
+            &new,
+            |_, _| Ok(b"next".to_vec()),
+        )
+        .unwrap();
         assert_eq!(scan(dir.path(), &[], &new).unwrap(), new);
     }
 
@@ -433,11 +484,11 @@ mod tests {
         let external = tempdir().unwrap();
         std::os::unix::fs::symlink(external.path(), dir.path().join("linked")).unwrap();
         let new = Manifest::from([("linked/escaped".into(), digest(b"bad"))]);
-        assert!(checkout(dir.path(), &[], &old, &new, |_, _| panic!()).is_err());
+        assert!(checkout(dir.path(), &[], &[], &old, &new, |_, _| panic!()).is_err());
         assert!(!external.path().join("escaped").exists());
         fs::write(dir.path().join(".flowignore"), "linked/").unwrap();
         let old = scan(dir.path(), &[], &old).unwrap();
-        assert!(checkout(dir.path(), &[], &old, &new, |_, _| Ok(b"bad".to_vec())).is_err());
+        assert!(checkout(dir.path(), &[], &[], &old, &new, |_, _| Ok(b"bad".to_vec())).is_err());
         assert!(!external.path().join("escaped").exists());
     }
 }

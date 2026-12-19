@@ -190,6 +190,12 @@ fn clone_source(source: &str, root: &Path) -> Result<()> {
     let mut cmd = git(
         root,
         &[
+            // ls-tree normalizes historical modes such as 100664 to 100644.
+            // Require canonical modes on the wire before losing that distinction.
+            "-c",
+            "fetch.fsck.badFilemode=error",
+            "-c",
+            "fetch.fsck.zeroPaddedFilemode=error",
             "clone",
             "--bare",
             "--quiet",
@@ -242,31 +248,36 @@ struct Commit {
 }
 
 fn parse_commit(raw: &[u8]) -> Result<Commit> {
-    let end = raw
-        .windows(2)
-        .position(|p| p == b"\n\n")
-        .context("missing Git commit header")?;
-    let headers = String::from_utf8_lossy(&raw[..end]);
-    let field = |name: &str| {
-        headers
-            .lines()
-            .find_map(|line| line.strip_prefix(name))
-            .with_context(|| format!("missing Git {name}header"))
+    // A commit can end immediately after the last header, with no separator.
+    let (headers, message) = match raw.windows(2).position(|p| p == b"\n\n") {
+        Some(end) => (&raw[..end], &raw[end + 2..]),
+        None => (raw, &[][..]),
     };
-    let tree = field("tree ")?;
+    let headers = String::from_utf8_lossy(headers);
+    let mut lines = headers.lines();
+    let tree = lines
+        .next()
+        .and_then(|line| line.strip_prefix("tree "))
+        .context("missing Git tree header")?;
     check_oid(tree)?;
-    let author = field("author ")?;
+    // Git recognizes only the contiguous parent block following the tree.
+    // A later "parent " header is opaque metadata, not an ancestry edge.
+    let parents = lines
+        .clone()
+        .map_while(|line| line.strip_prefix("parent "))
+        .map(str::to_owned)
+        .collect();
+    let author = lines
+        .find_map(|line| line.strip_prefix("author "))
+        .context("missing Git author header")?;
     let (author, _) = author.rsplit_once(' ').context("missing Git time zone")?;
     let (author, timestamp) = author.rsplit_once(' ').context("missing Git timestamp")?;
     Ok(Commit {
         tree: tree.to_owned(),
-        parents: headers
-            .lines()
-            .filter_map(|s| s.strip_prefix("parent ").map(str::to_owned))
-            .collect(),
+        parents,
         author: author.to_owned(),
         timestamp: timestamp.parse()?,
-        message: String::from_utf8_lossy(&raw[end + 2..]).into_owned(),
+        message: String::from_utf8_lossy(message).into_owned(),
     })
 }
 
@@ -490,6 +501,36 @@ impl Writer {
     }
 }
 
+pub(crate) fn valid_author(author: &str) -> bool {
+    let name = author.trim();
+    if name.is_empty() || author.chars().any(char::is_control) {
+        return false;
+    }
+    if !name.contains(['<', '>']) {
+        return true;
+    }
+    let Some((person, address)) = name.strip_suffix('>').and_then(|s| s.rsplit_once(" <")) else {
+        return false;
+    };
+    !person.contains(['<', '>'])
+        && !address.is_empty()
+        && !address.contains(['<', '>'])
+        && !address.chars().any(char::is_whitespace)
+}
+
+fn export_identity(author: &str) -> String {
+    let name = author.trim();
+    if valid_author(author) && name.ends_with('>') {
+        return name.to_owned();
+    }
+    // Older native saves could contain unmatched brackets. Keep their text
+    // as a display name, never as Git syntax. Leave stored history untouched.
+    let display = name.replace(['<', '>'], "");
+    let display = display.trim();
+    let display = if display.is_empty() { "local" } else { display };
+    format!("{display} <flow@localhost>")
+}
+
 fn commit_bytes(store: &Store, rev: &Revision, tree: &str, parents: &[String]) -> Result<Vec<u8>> {
     if let Some(id) = &rev.git {
         let bytes = store.blob(id)?;
@@ -505,25 +546,11 @@ fn commit_bytes(store: &Store, rev: &Revision, tree: &str, parents: &[String]) -
         return Ok(bytes);
     }
 
-    let name = rev.author.trim();
     ensure!(
-        !name.is_empty() && !name.chars().any(char::is_control) && !rev.message.contains('\0'),
+        !rev.author.chars().any(char::is_control) && !rev.message.contains('\0'),
         "invalid Git author or message"
     );
-    let identity = if name.contains(['<', '>']) {
-        let (person, address) = name
-            .rsplit_once(" <")
-            .context("use Name <email> for a Git author")?;
-        ensure!(
-            !person.contains(['<', '>'])
-                && address.ends_with('>')
-                && !address[..address.len() - 1].contains(['<', '>']),
-            "invalid Git author"
-        );
-        name.to_owned()
-    } else {
-        format!("{name} <flow@localhost>")
-    };
+    let identity = export_identity(&rev.author);
     let mut bytes = format!("tree {tree}\n");
     for id in parents {
         bytes.push_str(&format!("parent {id}\n"));
@@ -625,4 +652,29 @@ pub fn export(store: &Store, dir: &Path) -> Result<Value> {
                   "branches":branches,"workspace_branches":extra}),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_legacy_native_author_without_changing_the_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::init(dir.path())?;
+        let mut rev = store.revision(&store.state.branches["main"])?;
+        rev.author = "Bob <bob@example.org".into();
+        rev.timestamp = 123;
+        let id = store.put_revision(&rev)?;
+        let raw = commit_bytes(&store, &store.revision(&id)?, &"1".repeat(40), &[])?;
+        let raw = str::from_utf8(&raw)?;
+        for field in ["author", "committer"] {
+            assert!(raw.contains(&format!(
+                "\n{field} Bob bob@example.org <flow@localhost> 123 +0000\n"
+            )));
+        }
+        assert_eq!(store.revision(&id)?, rev);
+        assert_eq!(export_identity("<>"), "local <flow@localhost>");
+        Ok(())
+    }
 }

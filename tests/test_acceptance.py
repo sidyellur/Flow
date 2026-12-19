@@ -137,6 +137,33 @@ class CliWorkflow(unittest.TestCase):
         self.assertEqual((self.root / "after/other").read_bytes(), b"\x00\xff")
         self.assertIn(b"Sparse edit", self.flow(task, "history"))
 
+    def test_sparse_checkout_keeps_local_ignore_rules(self):
+        (self.tree / "src").mkdir()
+        tracked = self.tree / "src/work"
+        tracked.write_text("first")
+        first = json.loads(self.flow(self.tree, "--json", "save", "First"))["id"]
+        self.flow(self.tree, "submit")
+        self.flow(self.root, "open", self.repo, "sparse", "--sparse", "src")
+        task = self.root / "sparse"
+        (task / ".flowignore").write_text("build/\n")
+        (task / "build").mkdir()
+        (task / "build/output").write_text("private")
+        status = json.loads(self.flow(task, "--json", "status"))
+        self.assertEqual(status["local_changes"], [])
+        self.flow(task, "start", "another task")
+        self.flow(task, "switch", status["workspace"]["name"])
+
+        tracked.write_text("second")
+        self.flow(self.tree, "save", "Second")
+        self.flow(self.tree, "submit")
+        self.flow(task, "sync")
+        self.assertEqual((task / "src/work").read_text(), "second")
+        self.flow(task, "restore", first)
+        self.assertEqual((task / "src/work").read_text(), "first")
+        self.assertEqual((task / ".flowignore").read_text(), "build/\n")
+        self.assertEqual((task / "build/output").read_text(), "private")
+        self.assertIn(b"local edits at src/work", self.flow(task, "sync", success=False))
+
     def test_ignore_new_files_but_preserve_tracked_edits(self):
         tracked = self.tree / "tracked"
         tracked.write_text("initial")

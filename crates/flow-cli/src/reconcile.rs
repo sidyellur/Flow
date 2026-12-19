@@ -40,11 +40,14 @@ pub fn record(store: &Store, parents: Vec<String>, tree: Tree, message: &str) ->
         !message.trim().is_empty() && message.len() <= 16384 && !message.contains('\0'),
         "Enter a message between 1 byte and 16 KiB."
     );
-    let author = ["FLOW_AUTHOR", "USER"]
-        .iter()
-        .filter_map(|s| std::env::var(s).ok())
-        .find(|a| !a.trim().is_empty() && !a.chars().any(char::is_control))
-        .unwrap_or_else(|| "local".to_owned());
+    let author = match std::env::var("FLOW_AUTHOR") {
+        Ok(name) if crate::bridge::valid_author(&name) => name,
+        Err(std::env::VarError::NotPresent) => std::env::var("USER")
+            .ok()
+            .filter(|name| crate::bridge::valid_author(name))
+            .unwrap_or_else(|| "local".to_owned()),
+        _ => bail!("Invalid FLOW_AUTHOR. Use a plain name or Name <email>."),
+    };
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;

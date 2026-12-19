@@ -140,6 +140,79 @@ class GitBridge(unittest.TestCase):
         self.load()
         self.assertEqual(self.flow("show", "HEAD")["commit"]["message"], "Native change")
 
+    def raw_object(self, kind, data):
+        path = self.root / "raw"
+        path.write_bytes(data)
+        return self.git("hash-object", "-w", "--literally", "-t", kind, path).strip().decode()
+
+    def test_late_parent_header_cannot_turn_a_real_merge_into_a_fast_forward(self):
+        base = self.example()
+        (self.source / "main.txt").write_text("main work")
+        self.env["GIT_COMMITTER_DATE"] = "2001-01-01T00:00:00Z"
+        main = self.commit("Main work")
+        self.git("switch", "-qc", "zother", base)
+        (self.source / "other.txt").write_text("other work")
+        self.git("add", "other.txt")
+        tree = self.git("write-tree").strip().decode()
+        raw = (f"tree {tree}\nparent {base}\nauthor E <e@e> 1700000000 +0000\n"
+               f"committer E <e@e> 1700000000 +0000\nparent {main}\n\nOther work\n")
+        oid = self.raw_object("commit", raw.encode())
+        self.git("update-ref", "refs/heads/zother", oid)
+        self.git("switch", "-q", "trunk")
+        self.git("fsck", "--strict")
+        self.assertEqual(self.git("log", "-1", "--format=%P", "zother").strip().decode(), base)
+        info = self.load()
+        self.flow("merge", "zother")
+        self.assertEqual((self.local / "main.txt").read_text(), "main work")
+        self.assertEqual((self.local / "other.txt").read_text(), "other work")
+        self.assertEqual(self.flow("show", "HEAD")["commit"]["parents"],
+                         [info["head"], info["branches"]["zother"]])
+        self.dump()
+        self.assertEqual(self.git("cat-file", "commit", "zother", cwd=self.export), raw.encode())
+        self.verify_git()
+
+    def test_refuse_noncanonical_mode_in_historical_tree_before_publishing(self):
+        self.example()
+        blob = self.git("rev-parse", "HEAD:first").strip().decode()
+        tree = self.raw_object("tree", b"100664 first\0" + bytes.fromhex(blob))
+        odd = self.git("commit-tree", tree, "-m", "Noncanonical").strip().decode()
+        good = self.git("commit-tree", "HEAD^{tree}", "-p", odd, "-m", "Canonical").strip().decode()
+        self.git("update-ref", "refs/heads/trunk", good)
+        self.assertIn(b"100644", self.git("ls-tree", "HEAD^"))
+        self.assertIn(b"badFilemode", self.load(fail=True))
+        self.assertFalse(self.local.exists())
+        self.assertEqual([], list(self.root.glob(".flow-exchange-*")))
+
+    def test_header_only_commit_round_trips(self):
+        base = self.example()
+        tree = self.git("rev-parse", "HEAD^{tree}").strip().decode()
+        raw = (f"tree {tree}\nparent {base}\nauthor E <e@e> 1700000000 +0000\n"
+               "committer E <e@e> 1700000000 +0000\n").encode()
+        tip = self.raw_object("commit", raw)
+        self.git("update-ref", "refs/heads/trunk", tip)
+        self.git("fsck", "--strict")
+        self.load()
+        self.assertEqual(self.flow("show", "HEAD")["commit"]["message"], "")
+        self.assertEqual(self.dump()["head"], tip)
+        self.assertEqual(self.git("cat-file", "commit", "HEAD", cwd=self.export), raw)
+        self.verify_git()
+
+    def test_invalid_author_cannot_advance_head(self):
+        self.local.mkdir()
+        self.flow("init")
+        head = self.flow("show", "HEAD")
+        (self.local / "f").write_text("data")
+        for author in ("Bob <bob@example.org", "Bob >bob<", "Bob <a> <b>", "Bob <>",
+                       "Bob\nImp"):
+            err = self.flow("save", "bad", env=dict(self.env, FLOW_AUTHOR=author), fail=True)
+            self.assertIn(b"FLOW_AUTHOR", err)
+            self.assertEqual(head, self.flow("show", "HEAD"))
+        self.flow("save", "good", env=dict(self.env, FLOW_AUTHOR="Bob"))
+        self.dump()
+        self.assertEqual(self.git("log", "-1", "--format=%an <%ae>", cwd=self.export),
+                         b"Bob <flow@localhost>\n")
+        self.verify_git()
+
     def test_sha256_nested_native_save(self):
         tip = self.example("sha256")
         self.load()
