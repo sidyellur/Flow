@@ -4,7 +4,7 @@ use crate::{offline, reconcile, working, Cli};
 use anyhow::{ensure, Context, Result};
 use flow_client::Repository;
 use flow_core::{validate_name, CreateWorkspace, Outcome, Patch, Save, Submit};
-use flow_local::{Entry, Store, Tree, REGULAR};
+use flow_local::{Entry, Store, Tree};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::HashSet, fs};
@@ -28,36 +28,21 @@ pub fn description(store: &Store) -> Result<Option<String>> {
     Ok(link.map(|l| format!("{} → {}/{}", l.workspace, l.repo, l.branch)))
 }
 
-fn regular(tree: &Tree) -> Result<()> {
-    if let Some((path, _)) = tree.iter().find(|(_, v)| v.mode != REGULAR) {
-        anyhow::bail!("The shared server cannot preserve executable modes or symlinks ({path}). Keep this project local or use Git export.");
-    }
-    Ok(())
-}
-
 // Interpret only validated repository-relative paths, never server-provided
 // filesystem paths. The content endpoint is verified independently below.
 fn snapshot(api: &Repository, id: &str) -> Result<Tree> {
     let tree: Tree = api
         .tree(id, None)?
         .into_iter()
-        .map(|(p, hash)| {
-            (
-                p,
-                Entry {
-                    hash,
-                    mode: REGULAR,
-                },
-            )
-        })
-        .collect();
+        .map(|(p, value)| Ok((p, Entry::decode(&value).map_err(anyhow::Error::msg)?)))
+        .collect::<Result<_>>()?;
     flow_local::validate_tree(&tree)?;
     Ok(tree)
 }
 
 pub fn link(cli: &Cli, store: &Store, repo: &str, branch: &str, create: bool) -> Result<()> {
     ensure!(
-        !store.root.join(".flow").join(FILE).try_exists()?,
+        !store.root.join(".flow").join(FILE).try_exists()? && crate::hybrid::load(store)?.is_none(),
         "Already connected. Run 'flow disconnect' before changing servers."
     );
     validate_name(branch).map_err(anyhow::Error::msg)?;
@@ -68,7 +53,6 @@ pub fn link(cli: &Cli, store: &Store, repo: &str, branch: &str, create: bool) ->
     let active = &store.state.active;
     let head = &store.state.workspaces[active].head;
     let tree = store.revision(head)?.tree;
-    regular(&tree)?;
     offline::require_clean(store, &tree)?;
     let api = crate::connect(repo)?;
     let remote = if create {
@@ -126,7 +110,6 @@ pub fn exchange(cli: &Cli, store: &mut Store, submit: bool) -> Result<()> {
         "The connected workspace was replaced. Run 'flow disconnect' before reconnecting."
     );
     let tree = store.revision(&head)?.tree;
-    regular(&tree)?;
     offline::require_clean(store, &tree)?;
     let api = crate::connect(&link.repo)?;
     let target = crate::branch_head(&api, &link.branch)?;
@@ -238,9 +221,10 @@ fn publish(
                 );
             }
         }
-        changes.insert(path.into(), hash.cloned());
+        changes.insert(path.into(), tree.get(path).map(Entry::encode));
     }
     let saved = api.save(&Save {
+        checkpoint: None,
         workspace: name.clone(),
         expected_head: target.into(),
         changes,

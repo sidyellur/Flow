@@ -2,7 +2,7 @@
 
 **Version control for humans and concurrent agents.** Use Flow as a single offline binary, or run a shared server for teams and agents. Both modes save revisions in isolated workspaces. You decide when to integrate them. Neither mode requires an AI service.
 
-[Local guide](docs/local.md) · [Filesystem monitoring](docs/monitor.md) · [Git import and export](docs/git.md) · [Backups](docs/recovery.md) · [Server setup](#server-setup) · [Agent API](docs/protocol.md) · [Local benchmarks](benchmarks/MONITOR.md) · [Server benchmarks](benchmarks/RESULTS.md)
+[Hybrid teams](docs/hybrid.md) · [Agent credentials and activity](docs/coordination.md) · [Multi-user benchmarks](benchmarks/HYBRID.md) · [Local guide](docs/local.md) · [Filesystem monitoring](docs/monitor.md) · [Git import and export](docs/git.md) · [Backups](docs/recovery.md) · [Server setup](#server-setup) · [Agent API](docs/protocol.md) · [Local benchmarks](benchmarks/MONITOR.md) · [Server benchmarks](benchmarks/RESULTS.md)
 
 ## Quickstart
 
@@ -26,7 +26,7 @@ flow history
 flow doctor
 ```
 
-**Flow 0.4.1 is experimental.** Keep your original history and independent backups while evaluating it. Local mode saves regular files, executable bits and safe relative symlinks. The online server stores regular file paths and bytes. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
+**Flow 0.5.0 is experimental.** Keep your original history and independent backups while evaluating it. Both modes preserve file contents, executable bits and safe relative symlinks. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
 
 Linux saves reuse unchanged tracked files when the index is safe to use. Large batches of new files go directly into compressed packs. Run `flow pack` to compact a local project manually. Once packed, use Flow 0.3 or later for that repository. See [compatibility and storage](docs/local.md#compact-a-local-project).
 
@@ -46,7 +46,22 @@ For repeated edits in a local Linux checkout, use `flow monitor start` once and 
 | Connect the active local workspace to a shared server | `flow connect REPO`, `flow sync --server`, `flow submit --server` |
 | Use the original server-only workflow | `flow init REPO` or `flow open REPO` |
 
-Git exchange uses the installed Git executable for a one-time transfer of supported branch histories. Keep the source intact. Tags, submodules, uncommitted work, and continuous Git remote sync are outside this release. Read the [Git guide](docs/git.md) before importing. Explicit server exchange transfers [regular file snapshots](docs/local.md#connect-one-workspace-to-a-shared-flow-server).
+Git exchange uses the installed Git executable for a one-time transfer of supported branch histories. Keep the source intact. Tags, submodules, uncommitted work, and continuous Git remote sync are outside this release. Read the [Git guide](docs/git.md) before importing. Explicit server exchange transfers [file snapshots](docs/local.md#connect-one-workspace-to-a-shared-flow-server).
+
+## Hybrid work for teams
+
+Give each human or agent [its own credential](docs/coordination.md). With an existing repository, set `FLOW_URL` and `FLOW_TOKEN` and use one directory per concurrent writer.
+
+```sh
+flow open shop refunds --hybrid --workspace ana-refunds --task "Check refunds"
+cd refunds
+# Edit files.
+flow save "Check amount"       # local and usable offline
+flow checkpoint                # copy the saved snapshot to this server workspace
+flow submit --server           # request publication to the shared branch
+```
+
+For automatic checkpoints use `flow replicate start`. Add `--activity` to announce task and path names, including unsaved paths. `flow activity` reports possible overlaps. The [hybrid guide](docs/hybrid.md) explains review, retry, recovery on another machine and the limits of snapshot replication. Patch-producing agents can skip checkout entirely with the [HTTP API](docs/protocol.md).
 
 ## Server setup
 
@@ -99,7 +114,7 @@ Run `docker compose stop` to pause the deployment and `docker compose up -d --wa
 | `flow save "Message"` | Save changes to tracked files, deletions, and new unignored files as an immutable server revision. |
 | `flow submit` | Integrate into the target branch or return a conflict, policy failure, or review request. Run `flow sync` to bring other integrated edits into your workspace. |
 
-**Check your files before saving.** Keep credentials outside the workspace. The server tracks file bytes and paths up to 128 MiB per file. Only local repositories preserve executable bits and supported symlinks. Neither preserves ownership or empty directories. Use a case-sensitive filesystem. See the [storage model and path rules](docs/data-model.md).
+**Check your files before saving.** Keep credentials outside the workspace. The server tracks file bytes and paths up to 128 MiB per file. File ownership and empty directories are omitted. Use a case-sensitive filesystem. See the [storage model and path rules](docs/data-model.md).
 
 ### Keep generated files out of history
 
@@ -176,7 +191,7 @@ Record the recovery project name and verify branch tips, historical revisions, a
 
 ## Build a portable release
 
-On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.4.1-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
+On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.5.0-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
 
 ## Development and verification
 

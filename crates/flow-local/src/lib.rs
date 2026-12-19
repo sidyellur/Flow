@@ -17,22 +17,13 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-pub const REGULAR: u32 = 0o100644;
-pub const EXECUTABLE: u32 = 0o100755;
-pub const SYMLINK: u32 = 0o120000;
+pub use flow_core::{FileEntry as Entry, EXECUTABLE, REGULAR, SYMLINK};
 const MAX_METADATA: usize = 256 * 1024 * 1024;
 const FORMAT: u32 = 1;
 const CHUNK_ENTRIES: usize = 1024;
 const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CHUNKS: usize = 32768;
 const INDEX_BYTES: usize = MAX_CHUNKS * 68;
-
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Entry {
-    pub hash: String,
-    pub mode: u32,
-}
 
 pub type Tree = BTreeMap<String, Entry>;
 

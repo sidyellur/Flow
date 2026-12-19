@@ -1,0 +1,102 @@
+{
+  "system": "flow",
+  "owners": 10,
+  "agents": 250,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.209045,
+  "hot_files": 5,
+  "disk_bytes": {
+    "provision": {
+      "checkouts": 0,
+      "objects_allocated": 316891136,
+      "pg_database_size": 210237107
+    },
+    "open": {
+      "checkouts": 14336000,
+      "objects_allocated": 316891136,
+      "pg_database_size": 210261683
+    },
+    "save": {
+      "checkouts": 20377600,
+      "objects_allocated": 316891136,
+      "pg_database_size": 210261683
+    },
+    "replicate": {
+      "checkouts": 20377600,
+      "objects_allocated": 318603264,
+      "pg_database_size": 210900659
+    },
+    "integrate": {
+      "checkouts": 20541440,
+      "objects_allocated": 318603264,
+      "pg_database_size": 213391027
+    }
+  },
+  "open": {
+    "wall_s": 0.762543,
+    "agents_per_s": 327.85,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 124.264,
+      "p95_ms": 222.001,
+      "p100_ms": 239.017
+    },
+    "completion": {
+      "p50_ms": 397.676,
+      "p95_ms": 756.519,
+      "p100_ms": 762.543
+    }
+  },
+  "save": {
+    "wall_s": 0.245111,
+    "agents_per_s": 1019.95,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 40.053,
+      "p95_ms": 88.941,
+      "p100_ms": 133.103
+    },
+    "completion": {
+      "p50_ms": 148.092,
+      "p95_ms": 240.196,
+      "p100_ms": 245.111
+    }
+  },
+  "replicate": {
+    "wall_s": 0.829537,
+    "agents_per_s": 301.37,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 155.407,
+      "p95_ms": 181.508,
+      "p100_ms": 197.68
+    },
+    "completion": {
+      "p50_ms": 477.507,
+      "p95_ms": 820.305,
+      "p100_ms": 829.537
+    }
+  },
+  "integrate": {
+    "wall_s": 1.678283,
+    "agents_per_s": 148.96,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 307.782,
+      "p95_ms": 474.326,
+      "p100_ms": 572.961
+    },
+    "completion": {
+      "p50_ms": 877.865,
+      "p95_ms": 1610.98,
+      "p100_ms": 1678.283
+    }
+  },
+  "shared_history_size": 461,
+  "integrated": 230,
+  "conflicts": 20,
+  "repo": "hybrid-8222a219333c20f9",
+  "verified_agents": 250,
+  "total_s": 2.752931
+}

@@ -1,0 +1,214 @@
+{
+  "system": "git",
+  "owners": 10,
+  "agents": 1000,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.02292,
+  "hot_files": 5,
+  "disk_bytes": {
+    "provision": {
+      "checkouts": 0,
+      "bare": 147456
+    },
+    "open": {
+      "checkouts": 143360000,
+      "bare": 147456
+    },
+    "save": {
+      "checkouts": 167116800,
+      "bare": 147456
+    },
+    "replicate": {
+      "checkouts": 175308800,
+      "bare": 17309696
+    },
+    "integrate": {
+      "checkouts": 175308800,
+      "bare": 34680832
+    },
+    "recovery": {
+      "checkouts": 202137600,
+      "bare": 6598656
+    }
+  },
+  "open": {
+    "wall_s": 2.158939,
+    "agents_per_s": 463.19,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 92.155,
+      "p95_ms": 206.821,
+      "p100_ms": 407.172
+    },
+    "completion": {
+      "p50_ms": 971.428,
+      "p95_ms": 2118.999,
+      "p100_ms": 2158.939
+    }
+  },
+  "save": {
+    "wall_s": 1.550061,
+    "agents_per_s": 645.14,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 72.446,
+      "p95_ms": 117.437,
+      "p100_ms": 171.005
+    },
+    "completion": {
+      "p50_ms": 799.184,
+      "p95_ms": 1518.417,
+      "p100_ms": 1550.061
+    }
+  },
+  "replicate": {
+    "wall_s": 8.512408,
+    "agents_per_s": 117.48,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 392.99,
+      "p95_ms": 621.181,
+      "p100_ms": 1349.827
+    },
+    "completion": {
+      "p50_ms": 4103.377,
+      "p95_ms": 8203.834,
+      "p100_ms": 8512.408
+    }
+  },
+  "integrate": {
+    "wall_s": 18.3935,
+    "agents_per_s": 54.37,
+    "peak_active": 1,
+    "service": {
+      "p50_ms": 15.228,
+      "p95_ms": 34.281,
+      "p100_ms": 171.044
+    },
+    "completion": {
+      "p50_ms": 6390.317,
+      "p95_ms": 17194.128,
+      "p100_ms": 18393.5
+    }
+  },
+  "shared_history_size": 1810,
+  "integrated": 905,
+  "conflicts": 95,
+  "verified_agents": 1000,
+  "total_s": 28.455969,
+  "recovery": {
+    "wall_s": 2.934632,
+    "recovered": 95,
+    "rejection_to_integration": {
+      "p50_ms": 13270.735,
+      "p95_ms": 17700.839,
+      "p100_ms": 17864.432
+    },
+    "attempts_per_change": 1.095,
+    "attempt_histogram": {
+      "1": 905,
+      "2": 95
+    },
+    "attempts_by_rejected_agent": {
+      "agent0055": 2,
+      "agent0066": 2,
+      "agent0077": 2,
+      "agent0088": 2,
+      "agent0099": 2,
+      "agent0100": 2,
+      "agent0111": 2,
+      "agent0122": 2,
+      "agent0133": 2,
+      "agent0144": 2,
+      "agent0155": 2,
+      "agent0166": 2,
+      "agent0177": 2,
+      "agent0188": 2,
+      "agent0199": 2,
+      "agent0200": 2,
+      "agent0211": 2,
+      "agent0222": 2,
+      "agent0233": 2,
+      "agent0244": 2,
+      "agent0255": 2,
+      "agent0266": 2,
+      "agent0277": 2,
+      "agent0288": 2,
+      "agent0299": 2,
+      "agent0300": 2,
+      "agent0311": 2,
+      "agent0322": 2,
+      "agent0333": 2,
+      "agent0344": 2,
+      "agent0355": 2,
+      "agent0366": 2,
+      "agent0377": 2,
+      "agent0388": 2,
+      "agent0399": 2,
+      "agent0400": 2,
+      "agent0411": 2,
+      "agent0422": 2,
+      "agent0433": 2,
+      "agent0444": 2,
+      "agent0455": 2,
+      "agent0466": 2,
+      "agent0477": 2,
+      "agent0488": 2,
+      "agent0499": 2,
+      "agent0500": 2,
+      "agent0511": 2,
+      "agent0522": 2,
+      "agent0533": 2,
+      "agent0544": 2,
+      "agent0555": 2,
+      "agent0566": 2,
+      "agent0577": 2,
+      "agent0588": 2,
+      "agent0599": 2,
+      "agent0600": 2,
+      "agent0611": 2,
+      "agent0622": 2,
+      "agent0633": 2,
+      "agent0644": 2,
+      "agent0655": 2,
+      "agent0666": 2,
+      "agent0677": 2,
+      "agent0688": 2,
+      "agent0699": 2,
+      "agent0700": 2,
+      "agent0711": 2,
+      "agent0722": 2,
+      "agent0733": 2,
+      "agent0744": 2,
+      "agent0755": 2,
+      "agent0766": 2,
+      "agent0777": 2,
+      "agent0788": 2,
+      "agent0799": 2,
+      "agent0800": 2,
+      "agent0811": 2,
+      "agent0822": 2,
+      "agent0833": 2,
+      "agent0844": 2,
+      "agent0855": 2,
+      "agent0866": 2,
+      "agent0877": 2,
+      "agent0888": 2,
+      "agent0899": 2,
+      "agent0900": 2,
+      "agent0911": 2,
+      "agent0922": 2,
+      "agent0933": 2,
+      "agent0944": 2,
+      "agent0955": 2,
+      "agent0966": 2,
+      "agent0977": 2,
+      "agent0988": 2,
+      "agent0999": 2
+    },
+    "shared_history_size": 1999,
+    "share_pct": 9.35
+  },
+  "resolved_total_s": 31.390601
+}

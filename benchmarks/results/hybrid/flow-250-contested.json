@@ -1,0 +1,146 @@
+{
+  "system": "flow",
+  "owners": 10,
+  "agents": 250,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.492652,
+  "hot_files": 5,
+  "disk_bytes": {
+    "provision": {
+      "checkouts": 0,
+      "objects_allocated": 338935808,
+      "pg_database_size": 317879987
+    },
+    "open": {
+      "checkouts": 14336000,
+      "objects_allocated": 338935808,
+      "pg_database_size": 317920947
+    },
+    "save": {
+      "checkouts": 20377600,
+      "objects_allocated": 338935808,
+      "pg_database_size": 317920947
+    },
+    "replicate": {
+      "checkouts": 20377600,
+      "objects_allocated": 340639744,
+      "pg_database_size": 318330547
+    },
+    "integrate": {
+      "checkouts": 20541440,
+      "objects_allocated": 340639744,
+      "pg_database_size": 320837299
+    },
+    "recovery": {
+      "checkouts": 21741568,
+      "objects_allocated": 340754432,
+      "pg_database_size": 321541811
+    }
+  },
+  "open": {
+    "wall_s": 0.744322,
+    "agents_per_s": 335.88,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 136.08,
+      "p95_ms": 180.36,
+      "p100_ms": 222.384
+    },
+    "completion": {
+      "p50_ms": 450.328,
+      "p95_ms": 731.124,
+      "p100_ms": 744.322
+    }
+  },
+  "save": {
+    "wall_s": 0.216758,
+    "agents_per_s": 1153.36,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 37.61,
+      "p95_ms": 67.091,
+      "p100_ms": 81.75
+    },
+    "completion": {
+      "p50_ms": 124.534,
+      "p95_ms": 210.83,
+      "p100_ms": 216.758
+    }
+  },
+  "replicate": {
+    "wall_s": 0.923027,
+    "agents_per_s": 270.85,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 164.569,
+      "p95_ms": 223.038,
+      "p100_ms": 257.803
+    },
+    "completion": {
+      "p50_ms": 554.031,
+      "p95_ms": 914.786,
+      "p100_ms": 923.027
+    }
+  },
+  "integrate": {
+    "wall_s": 1.816696,
+    "agents_per_s": 137.61,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 336.561,
+      "p95_ms": 501.7,
+      "p100_ms": 600.808
+    },
+    "completion": {
+      "p50_ms": 886.48,
+      "p95_ms": 1751.186,
+      "p100_ms": 1816.696
+    }
+  },
+  "shared_history_size": 461,
+  "integrated": 230,
+  "conflicts": 20,
+  "repo": "hybrid-564293409c251f51",
+  "verified_agents": 250,
+  "total_s": 2.956481,
+  "recovery": {
+    "wall_s": 0.403247,
+    "recovered": 20,
+    "rejection_to_integration": {
+      "p50_ms": 965.068,
+      "p95_ms": 1325.416,
+      "p100_ms": 1490.026
+    },
+    "attempts_per_change": 1.08,
+    "attempt_histogram": {
+      "1": 230,
+      "2": 20
+    },
+    "attempts_by_rejected_agent": {
+      "agent0055": 2,
+      "agent0066": 2,
+      "agent0077": 2,
+      "agent0088": 2,
+      "agent0099": 2,
+      "agent0100": 2,
+      "agent0111": 2,
+      "agent0122": 2,
+      "agent0133": 2,
+      "agent0144": 2,
+      "agent0155": 2,
+      "agent0166": 2,
+      "agent0177": 2,
+      "agent0188": 2,
+      "agent0199": 2,
+      "agent0200": 2,
+      "agent0211": 2,
+      "agent0222": 2,
+      "agent0233": 2,
+      "agent0244": 2
+    },
+    "shared_history_size": 500,
+    "share_pct": 12.0
+  },
+  "resolved_total_s": 3.359728
+}

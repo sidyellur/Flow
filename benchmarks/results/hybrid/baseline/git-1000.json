@@ -1,0 +1,71 @@
+{
+  "system": "git",
+  "owners": 10,
+  "agents": 1000,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.211953,
+  "open": {
+    "wall_s": 2.095716,
+    "agents_per_s": 477.16,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 97.838,
+      "p95_ms": 158.398,
+      "p100_ms": 239.128
+    },
+    "completion": {
+      "p50_ms": 1033.695,
+      "p95_ms": 1984.786,
+      "p100_ms": 2095.716
+    }
+  },
+  "save": {
+    "wall_s": 1.653912,
+    "agents_per_s": 604.63,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 79.291,
+      "p95_ms": 118.97,
+      "p100_ms": 188.188
+    },
+    "completion": {
+      "p50_ms": 873.154,
+      "p95_ms": 1601.47,
+      "p100_ms": 1653.912
+    }
+  },
+  "replicate": {
+    "wall_s": 8.403826,
+    "agents_per_s": 118.99,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 394.485,
+      "p95_ms": 588.881,
+      "p100_ms": 1070.289
+    },
+    "completion": {
+      "p50_ms": 4315.227,
+      "p95_ms": 8191.656,
+      "p100_ms": 8403.826
+    }
+  },
+  "integrate": {
+    "wall_s": 15.558473,
+    "agents_per_s": 64.27,
+    "peak_active": 1,
+    "service": {
+      "p50_ms": 14.384,
+      "p95_ms": 25.349,
+      "p100_ms": 128.534
+    },
+    "completion": {
+      "p50_ms": 6007.148,
+      "p95_ms": 14440.763,
+      "p100_ms": 15558.473
+    }
+  },
+  "shared_history_size": 2000,
+  "verified_agents": 1000,
+  "total_s": 25.616211
+}

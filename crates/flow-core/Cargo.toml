@@ -10,5 +10,6 @@ diffy.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+futures-executor = "0.3"
 serde_json.workspace = true
 proptest = "1"

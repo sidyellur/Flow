@@ -1,7 +1,7 @@
-//! Materialization for the local object store. The caller holds the checkout
-//! lock. Work only on regular files and link text, never through a symlink.
+//! Materialization shared by local and server checkouts. The caller holds the
+//! checkout lock. Work only on regular files and link text, never through a symlink.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use flow_core::{validate_path, MAX_BLOB_BYTES, MAX_PATH_BYTES};
+use flow_core::{validate_path, MAX_BLOB_BYTES};
 use flow_local::{validate_tree, Entry, Store, Tree, EXECUTABLE, REGULAR, SYMLINK};
 use tempfile::TempDir;
 
@@ -23,82 +23,17 @@ fn valid(path: &str) -> Result<()> {
         .with_context(|| format!("invalid working path {path:?}"))
 }
 
-/// Validate the stored text even for a dangling link, without opening its target.
 pub fn validate_link(path: &str, bytes: &[u8]) -> Result<()> {
-    valid(path)?;
-    ensure!(path != ".flowignore", ".flowignore must be a regular file");
-    let target = str::from_utf8(bytes).context("non-UTF-8 link target")?;
-    ensure!(
-        !target.is_empty() && !target.starts_with('/') && target.len() <= MAX_PATH_BYTES,
-        "unsafe symlink at {path}. Use a relative target inside the project."
-    );
-    let mut depth = path.matches('/').count();
-    for part in target.split('/') {
-        match part {
-            "" | "." => (),
-            ".." => {
-                depth = depth
-                    .checked_sub(1)
-                    .with_context(|| format!("symlink {path} escapes the checkout"))?
-            }
-            _ => {
-                valid(part)?;
-                depth += 1;
-            }
-        }
-    }
-    Ok(())
+    flow_core::validate_link(path, bytes).map_err(anyhow::Error::msg)
 }
 
-/// Check the *resulting* link graph. Two independently relative links can
-/// together escape (e.g. d/l -> .. and x -> d/l/../outside). Reject any
-/// dependency on a hidden local symlink that is absent from the new tree.
 fn check_links(root: Option<&Path>, old: &Tree, links: &Links) -> Result<()> {
-    for (path, target) in links {
-        let mut stack: Vec<_> = path.split('/').collect();
-        stack.pop();
-        let mut steps: VecDeque<_> = target.split('/').collect();
-        let mut expansions = 0;
-        let mut virtual_dir =
-            path.match_indices('/')
-                .enumerate()
-                .find_map(|(index, (offset, _))| {
-                    old.contains_key(&path[..offset]).then_some(index + 1)
-                });
-        while let Some(part) = steps.pop_front() {
-            match part {
-                "" | "." => (),
-                ".." => {
-                    ensure!(stack.pop().is_some(), "symlink {path} escapes the checkout");
-                    if virtual_dir.is_some_and(|d| stack.len() < d) {
-                        virtual_dir = None;
-                    }
-                }
-                name => {
-                    stack.push(name);
-                    let prefix = stack.join("/");
-                    if let Some(next) = links.get(&prefix) {
-                        expansions += 1;
-                        ensure!(expansions < 40, "symlink cycle or too many hops at {path}");
-                        stack.pop();
-                        for component in next.split('/').rev() {
-                            steps.push_front(component);
-                        }
-                    } else if old.contains_key(&prefix) {
-                        // A tracked file/link being replaced by a directory.
-                        // Never inspect paths through the previous node.
-                        virtual_dir.get_or_insert(stack.len());
-                    } else if virtual_dir.is_none() {
-                        ensure!(
-                            !root.is_some_and(|r| r.join(&prefix).is_symlink()),
-                            "symlink {path} would traverse local symlink {prefix}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+    flow_core::check_link_graph(
+        links,
+        |p| old.contains_key(p),
+        |p| root.is_some_and(|r| r.join(p).is_symlink()),
+    )
+    .map_err(anyhow::Error::msg)
 }
 
 /// Validate a prospective snapshot independently of the current working copy.
@@ -445,7 +380,30 @@ mod hints {
     }
 }
 
+pub fn selected(path: &str, sparse: &[String]) -> bool {
+    sparse.is_empty()
+        || sparse.iter().any(|prefix| {
+            path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+}
+
+/// Sparse selections belong to the workspace linked to the server.
+pub(super) fn sparse(store: &Store) -> Result<Vec<String>> {
+    sparse_for(store, &store.state.active)
+}
+
+fn sparse_for(store: &Store, workspace: &str) -> Result<Vec<String>> {
+    Ok(crate::hybrid::load(store)?
+        .filter(|link| link.local_workspace == workspace)
+        .map(|link| link.paths)
+        .unwrap_or_default())
+}
+
 struct Walk<'a> {
+    sparse: &'a [String],
     tracked: &'a Tree,
     rules: HashSet<String>,
     #[cfg(target_os = "linux")]
@@ -489,7 +447,9 @@ impl Walk<'_> {
         let mut path = String::with_capacity(prefix.len() + name.len() + 1);
         path.push_str(prefix);
         path.push_str(name);
-        let ignored = ignored_parent || ignored(&path, name, &self.rules);
+        let ignored = ignored_parent
+            || ignored(&path, name, &self.rules)
+            || (path == ".flowignore" && !selected(&path, self.sparse));
         if item.file_type()?.is_dir() {
             if ignored && !tracked_below(&path, self.tracked) {
                 return Ok(());
@@ -511,6 +471,10 @@ impl Walk<'_> {
         if ignored && !self.tracked.contains_key(&path) {
             return Ok(());
         }
+        ensure!(
+            selected(&path, self.sparse),
+            "{path} is outside your sparse selection. Move it before continuing."
+        );
         #[cfg(target_os = "linux")]
         if let Some(cache) = self.cache.as_ref().filter(|c| c.warm()) {
             if let Some((entry, key)) = cache.probe(&path, &item.metadata()?, self.tracked) {
@@ -612,18 +576,16 @@ pub fn inspect(store: &Store, tracked: &Tree) -> Result<Tree> {
 // Inspection never writes objects. Saving rechecks metadata before enqueueing
 // bytes and deduplicates new content across the whole scan.
 pub(super) struct Scanner<'a> {
-    store: &'a Store,
+    save: Option<&'a Store>,
     tracked: &'a Tree,
-    save: bool,
     links: Links,
     batch: Batch,
     added: HashSet<String>,
 }
 
 impl<'a> Scanner<'a> {
-    pub(super) fn new(store: &'a Store, tracked: &'a Tree, save: bool) -> Self {
+    pub(super) fn new(tracked: &'a Tree, save: Option<&'a Store>) -> Self {
         Self {
-            store,
             tracked,
             save,
             links: Links::new(),
@@ -639,10 +601,10 @@ impl<'a> Scanner<'a> {
         metadata: &fs::Metadata,
     ) -> Result<Entry> {
         let mode = mode(metadata, path)?;
-        let hash = if self.save || mode == SYMLINK || metadata.len() <= 65536 {
+        let hash = if self.save.is_some() || mode == SYMLINK || metadata.len() <= 65536 {
             let bytes = content(file, path, mode, metadata.len())?;
             #[cfg(target_os = "linux")]
-            if self.save {
+            if self.save.is_some() {
                 ensure!(
                     hints::fields(metadata) == hints::fields(&fs::symlink_metadata(file)?),
                     "{path} changed while saving. Retry after the edit finishes."
@@ -653,14 +615,15 @@ impl<'a> Scanner<'a> {
                     .insert(path.to_owned(), String::from_utf8(bytes.clone())?);
             }
             let hash = blake3::hash(&bytes).to_hex().to_string();
-            if self.save
-                && self
+            if let Some(store) = self.save {
+                if self
                     .tracked
                     .get(path)
                     .is_none_or(|entry| entry.hash != hash)
-                && self.added.insert(hash.clone())
-            {
-                self.batch.push(self.store, &hash, bytes)?;
+                    && self.added.insert(hash.clone())
+                {
+                    self.batch.push(store, &hash, bytes)?;
+                }
             }
             hash
         } else {
@@ -675,34 +638,58 @@ impl<'a> Scanner<'a> {
         Ok(Entry { mode, hash })
     }
 
-    pub(super) fn finish(mut self, files: &Tree) -> Result<()> {
-        check_links(Some(&self.store.root), files, &self.links)?;
-        self.batch.flush(self.store)
+    pub(super) fn finish(mut self, root: &Path, files: &Tree) -> Result<()> {
+        check_links(Some(root), files, &self.links)?;
+        if let Some(store) = self.save {
+            self.batch.flush(store)?;
+        }
+        Ok(())
     }
 }
 
 fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
     let save = matches!(purpose, Purpose::Save | Purpose::VerifiedSave);
+    let indexed = matches!(purpose, Purpose::Save | Purpose::Inspect);
+    scan_files(
+        &store.root,
+        tracked,
+        &sparse(store)?,
+        save.then_some(store),
+        indexed.then_some(store),
+    )
+}
+
+/// Server scans and overwrite preflights bypass both the index and the local object store.
+pub(super) fn verify(root: &Path, tracked: &Tree, sparse: &[String]) -> Result<Tree> {
+    scan_files(root, tracked, sparse, None, None)
+}
+
+fn scan_files(
+    root: &Path,
+    tracked: &Tree,
+    sparse: &[String],
+    save: Option<&Store>,
+    index: Option<&Store>,
+) -> Result<Tree> {
     let walk = Walk {
         tracked,
-        rules: ignore_rules(read_ignore(&store.root)?.as_deref())?,
+        sparse,
+        rules: ignore_rules(read_ignore(root)?.as_deref())?,
         #[cfg(target_os = "linux")]
-        cache: if matches!(purpose, Purpose::Verify | Purpose::VerifiedSave) {
-            None
-        } else {
-            hints::Cache::open(&store.root, tracked.len(), save)
-        },
+        cache: index.and_then(|_| hints::Cache::open(root, tracked.len(), save.is_some())),
     };
-    let mut inventory = walk.inventory(&store.root)?;
-    let mut scanner = Scanner::new(store, tracked, save);
+    #[cfg(not(target_os = "linux"))]
+    let _ = index;
+    let mut inventory = walk.inventory(root)?;
+    let mut scanner = Scanner::new(tracked, save);
     #[cfg(target_os = "linux")]
     let reused = inventory.keys.len();
     for path in inventory.pending {
-        let (file, metadata) = locate(&store.root, &path)?;
+        let (file, metadata) = locate(root, &path)?;
         let entry = scanner.entry(&path, &file, &metadata)?;
         #[cfg(target_os = "linux")]
         if let Some(cache) = &walk.cache {
-            if save || tracked.get(&path) == Some(&entry) {
+            if save.is_some() || tracked.get(&path) == Some(&entry) {
                 if let Some(key) = cache.key(&path, &metadata, &entry.hash) {
                     inventory.keys.push(key);
                 }
@@ -711,9 +698,9 @@ fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
         inventory.files.push((path, entry));
     }
     let files = inventory.files.into_iter().collect();
-    scanner.finish(&files)?;
+    scanner.finish(root, &files)?;
     #[cfg(target_os = "linux")]
-    if let Some(cache) = walk.cache {
+    if let (Some(store), Some(cache)) = (index, walk.cache) {
         if inventory.keys.len() > reused && files.len() <= 524288 {
             let _ = cache.finish(store, inventory.keys.as_flattened());
         }
@@ -721,8 +708,8 @@ fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
     Ok(files)
 }
 
-fn clean(store: &Store, old: &Tree) -> Result<()> {
-    let actual = scan(store, old, false)?;
+pub(super) fn clean(root: &Path, old: &Tree, sparse: &[String]) -> Result<()> {
+    let actual = verify(root, old, sparse)?;
     if old == &actual {
         return Ok(());
     }
@@ -818,7 +805,7 @@ fn stage_file(file: &Path, mode: u32, bytes: &[u8]) -> Result<()> {
 
 #[path = "checkout.rs"]
 mod checkout;
-pub use checkout::{resume, transition, Publication};
+pub use checkout::{resume, switch, transition, Publication};
 
 // Fresh imports and recovery destinations do not have an earlier active
 // workspace to roll back to. Existing workspaces use transition instead.
@@ -834,6 +821,28 @@ fn install(
     dir: &Path,
     prepare: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    replace(
+        &store.root,
+        old,
+        new,
+        dir,
+        &sparse(store)?,
+        |_, hash| store.blob(hash),
+        prepare,
+    )
+}
+
+/// Stage only verified bytes. The caller controls how to fetch an object
+/// and how to preserve backups if the swaps fail after prepare().
+pub(super) fn replace(
+    root: &Path,
+    old: &Tree,
+    new: &Tree,
+    dir: &Path,
+    old_sparse: &[String],
+    mut fetch: impl FnMut(&str, &str) -> Result<Vec<u8>>,
+    prepare: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     validate_tree(old)?;
     validate_tree(new)?;
     let changed: BTreeSet<_> = old
@@ -842,9 +851,8 @@ fn install(
         .filter(|p| old.get(*p) != new.get(*p))
         .collect();
     if changed.is_empty() {
-        return clean(store, old);
+        return clean(root, old, old_sparse);
     }
-    let root = &store.root;
     let meta = root.join(".flow");
     ensure!(
         fs::symlink_metadata(&meta)?.is_dir(),
@@ -857,10 +865,7 @@ fn install(
         if entry.mode != SYMLINK && !changed.contains(path) {
             continue;
         }
-        let bytes = store
-            .blob(&entry.hash)
-            .with_context(|| format!("loading {path}"))?;
-        // Store::blob verifies the digest before returning any bytes.
+        let bytes = fetch(path, &entry.hash).with_context(|| format!("loading {path}"))?;
         if entry.mode == SYMLINK {
             validate_link(path, &bytes)?;
             links.insert(path.clone(), str::from_utf8(&bytes)?.to_owned());
@@ -872,7 +877,7 @@ fn install(
     }
 
     // No working files have moved yet. Re-check after reading large objects.
-    clean(store, old)?;
+    clean(root, old, old_sparse)?;
     check_links(Some(root), old, &links)?;
     for path in &changed {
         if new.contains_key(*path) {
@@ -970,6 +975,7 @@ mod tests {
         assert_eq!(saved.len(), 512);
         let cache = hints::Cache::open(&store.root, saved.len(), true).unwrap();
         let walk = Walk {
+            sparse: &[],
             tracked: &saved,
             rules: HashSet::new(),
             cache: Some(cache),
@@ -1021,6 +1027,7 @@ mod tests {
         let outside = tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
         let walk = Walk {
+            sparse: &[],
             tracked: &Tree::new(),
             rules: HashSet::new(),
             cache: None,

@@ -1,0 +1,96 @@
+{
+  "system": "flow",
+  "owners": 10,
+  "agents": 250,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.174692,
+  "open": {
+    "wall_s": 0.536181,
+    "agents_per_s": 466.26,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 98.552,
+      "p95_ms": 137.861,
+      "p100_ms": 158.599
+    },
+    "completion": {
+      "p50_ms": 318.869,
+      "p95_ms": 530.781,
+      "p100_ms": 536.181
+    }
+  },
+  "save": {
+    "wall_s": 0.227012,
+    "agents_per_s": 1101.26,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 37.366,
+      "p95_ms": 73.976,
+      "p100_ms": 121.898
+    },
+    "completion": {
+      "p50_ms": 136.959,
+      "p95_ms": 224.856,
+      "p100_ms": 227.012
+    }
+  },
+  "replicate": {
+    "wall_s": 0.912948,
+    "agents_per_s": 273.84,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 153.639,
+      "p95_ms": 269.969,
+      "p100_ms": 308.388
+    },
+    "completion": {
+      "p50_ms": 579.162,
+      "p95_ms": 906.062,
+      "p100_ms": 912.948
+    }
+  },
+  "integrate": {
+    "wall_s": 2.499912,
+    "agents_per_s": 100.0,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 458.415,
+      "p95_ms": 700.378,
+      "p100_ms": 777.223
+    },
+    "completion": {
+      "p50_ms": 1095.709,
+      "p95_ms": 2404.944,
+      "p100_ms": 2499.912
+    }
+  },
+  "shared_history_size": 500,
+  "repo": "hybrid-9c9ee612601f902b",
+  "activity": {
+    "connections": 250,
+    "dispatch_s": 0.010002,
+    "pending_after_dispatch": 250,
+    "wall_s": 0.321289,
+    "completion": {
+      "p50_ms": 203.323,
+      "p95_ms": 320.272,
+      "p100_ms": 321.289
+    },
+    "verified_actors": 250
+  },
+  "activity_hot": {
+    "connections": 250,
+    "dispatch_s": 0.010297,
+    "pending_after_dispatch": 250,
+    "wall_s": 0.382851,
+    "completion": {
+      "p50_ms": 175.257,
+      "p95_ms": 361.708,
+      "p100_ms": 382.851
+    },
+    "verified_actors": 250
+  },
+  "verified_agents": 250,
+  "total_s": 3.639872
+}

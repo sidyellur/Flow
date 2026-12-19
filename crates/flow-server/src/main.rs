@@ -1,12 +1,13 @@
 mod access;
 mod content;
+mod coordination;
 mod error;
 mod integrate;
 mod version;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use flow_storage::{Store, MAX_BLOB_BYTES};
@@ -47,6 +48,13 @@ fn router(app: App) -> Router {
         .route("/reviews", get(integrate::reviews))
         .route("/approvals", post(integrate::approve))
         .route("/policy", get(access::policy).put(access::set_policy))
+        .route(
+            "/activity",
+            get(coordination::activity).post(coordination::heartbeat),
+        )
+        .route("/activity/{workspace}", delete(coordination::clear))
+        .route("/agents", get(access::agents).post(access::delegate))
+        .route("/agents/{name}", delete(access::revoke_agent))
         .route("/members", post(access::add_member))
         .route(
             "/members/{name}",

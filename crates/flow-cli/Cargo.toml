@@ -16,6 +16,7 @@ diffy.workspace = true
 flow-client.workspace = true
 flow-core.workspace = true
 flow-local.workspace = true
+futures-executor = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

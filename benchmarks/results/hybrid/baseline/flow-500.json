@@ -1,0 +1,96 @@
+{
+  "system": "flow",
+  "owners": 10,
+  "agents": 500,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.349541,
+  "open": {
+    "wall_s": 0.978096,
+    "agents_per_s": 511.2,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 92.041,
+      "p95_ms": 121.436,
+      "p100_ms": 152.408
+    },
+    "completion": {
+      "p50_ms": 531.523,
+      "p95_ms": 964.772,
+      "p100_ms": 978.096
+    }
+  },
+  "save": {
+    "wall_s": 0.530025,
+    "agents_per_s": 943.35,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 44.778,
+      "p95_ms": 106.546,
+      "p100_ms": 159.038
+    },
+    "completion": {
+      "p50_ms": 333.143,
+      "p95_ms": 523.299,
+      "p100_ms": 530.025
+    }
+  },
+  "replicate": {
+    "wall_s": 1.521931,
+    "agents_per_s": 328.53,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 144.551,
+      "p95_ms": 168.121,
+      "p100_ms": 193.976
+    },
+    "completion": {
+      "p50_ms": 839.46,
+      "p95_ms": 1497.87,
+      "p100_ms": 1521.931
+    }
+  },
+  "integrate": {
+    "wall_s": 5.47214,
+    "agents_per_s": 91.37,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 442.411,
+      "p95_ms": 756.892,
+      "p100_ms": 864.305
+    },
+    "completion": {
+      "p50_ms": 2005.034,
+      "p95_ms": 5101.806,
+      "p100_ms": 5472.14
+    }
+  },
+  "shared_history_size": 1000,
+  "repo": "hybrid-85b3b2af34f0597f",
+  "activity": {
+    "connections": 500,
+    "dispatch_s": 0.059554,
+    "pending_after_dispatch": 500,
+    "wall_s": 12.787016,
+    "completion": {
+      "p50_ms": 7024.627,
+      "p95_ms": 12364.75,
+      "p100_ms": 12787.016
+    },
+    "verified_actors": 500
+  },
+  "activity_hot": {
+    "connections": 500,
+    "dispatch_s": 0.026207,
+    "pending_after_dispatch": 500,
+    "wall_s": 1.002069,
+    "completion": {
+      "p50_ms": 470.661,
+      "p95_ms": 948.551,
+      "p100_ms": 1002.069
+    },
+    "verified_actors": 500
+  },
+  "verified_agents": 500,
+  "total_s": 7.524096
+}

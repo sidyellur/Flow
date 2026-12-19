@@ -29,7 +29,32 @@ fn sync(dir: &Path) -> Result<()> {
 }
 
 pub fn transition(store: &Store, old: &Tree, target: &str, publication: Publication) -> Result<()> {
+    transition_to(store, old, target, &store.state.active, publication)
+}
+
+pub fn switch(store: &Store, old: &Tree, target: &str, workspace: &str) -> Result<()> {
+    transition_to(store, old, target, workspace, Publication::Operation)
+}
+
+fn transition_to(
+    store: &Store,
+    old: &Tree,
+    target: &str,
+    workspace: &str,
+    publication: Publication,
+) -> Result<()> {
     let new = store.revision(target)?.tree;
+    // Local merge, restore or undo can introduce paths that aren't in the
+    // linked view. Check the destination before changing the working tree.
+    let paths = sparse_for(store, workspace)?;
+    if !paths.is_empty() {
+        for path in new.keys() {
+            ensure!(
+                selected(path, &paths),
+                "{path} is outside your sparse selection. Use a different workspace."
+            );
+        }
+    }
     let dir = directory(store);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]

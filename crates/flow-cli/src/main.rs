@@ -1,12 +1,15 @@
 //! Human and machine interfaces share the same authenticated client and state.
 mod bridge;
+mod hybrid;
 mod local;
 mod monitor;
 mod monitored;
 mod offline;
 mod reconcile;
+mod replication;
 mod safety;
 mod shared;
+mod team;
 mod tree;
 mod working;
 
@@ -87,6 +90,8 @@ enum Command {
         /// Create the remote repository first (requires server administrator).
         #[arg(long)]
         create: bool,
+        #[command(flatten)]
+        link: HybridOptions,
     },
     /// Remove the local server link. Leaves both repositories intact.
     Disconnect,
@@ -99,7 +104,28 @@ enum Command {
         /// Repeat for individual files or directories.
         #[arg(long)]
         sparse: Vec<String>,
+        #[command(flatten)]
+        link: HybridOptions,
+        /// Recover a checkpoint from an existing server workspace.
+        #[arg(long, requires_all = ["workspace", "hybrid"])]
+        resume: bool,
     },
+    /// Replicate saved work to the server workspace without submitting it.
+    Checkpoint,
+    /// Run or inspect optional background checkpoints.
+    Replicate {
+        #[command(subcommand)]
+        action: replication::Action,
+    },
+    /// List delegated agents, grant credentials or revoke access.
+    Agents {
+        #[arg(long, global = true)]
+        repo: Option<String>,
+        #[command(subcommand)]
+        action: Option<team::AgentAction>,
+    },
+    /// List live tasks and advisory overlaps, or announce planned edits.
+    Activity(team::ActivityArgs),
     /// Begin a task in a new workspace. Use --branch for a fresh branch tip.
     Start {
         task: String,
@@ -115,6 +141,9 @@ enum Command {
     /// Save all local edits as an immutable workspace revision.
     Save {
         message: String,
+        /// Also checkpoint this save to a linked hybrid workspace.
+        #[arg(long)]
+        replicate: bool,
         /// Read file contents even when timestamps and monitor events imply no change.
         #[arg(long)]
         verify: bool,
@@ -187,6 +216,49 @@ enum Command {
     Reviews,
     /// Approve an exact pending integration as administrator.
     Approve { candidate: String },
+}
+
+#[derive(clap::Args)]
+struct HybridOptions {
+    /// Keep history locally and checkpoint to an isolated server workspace.
+    #[arg(long)]
+    hybrid: bool,
+    /// Server workspace name. Defaults to a unique name.
+    #[arg(long, requires = "hybrid")]
+    workspace: Option<String>,
+    /// Short task description for optional activity announcements.
+    #[arg(long, requires = "hybrid")]
+    task: Option<String>,
+}
+
+impl HybridOptions {
+    fn config<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+        paths: &'a [String],
+        resume: bool,
+        name: &'a str,
+    ) -> Result<hybrid::Config<'a>> {
+        let workspace = self.workspace.as_deref().unwrap_or(name);
+        let task = self.task.as_deref().unwrap_or(workspace);
+        ensure!(
+            !task.trim().is_empty() && task.len() <= 256 && !task.contains(char::is_control),
+            "Supply a one-line task of 1 to 256 bytes."
+        );
+        Ok(hybrid::Config {
+            repo,
+            branch,
+            paths,
+            workspace,
+            task,
+            resume,
+            task_provided: self.task.is_some(),
+        })
+    }
+}
+fn unique_workspace() -> String {
+    format!("agent-{}", Uuid::new_v4().simple())
 }
 
 #[derive(Subcommand)]
@@ -365,6 +437,9 @@ impl Cli {
     fn run(&self) -> Result<()> {
         use Command::*;
         match &self.command {
+            Agents { repo, action } => return team::agents(self, repo.as_deref(), action.as_ref()),
+            Activity(args) => return team::activity(self, args),
+            Replicate { action } => return replication::command(self, action),
             Monitor { action } => {
                 let root =
                     offline::find()?.context("File monitoring requires a local Flow checkout.")?;
@@ -423,20 +498,29 @@ impl Cli {
                 dir,
                 branch,
                 sparse,
+                link,
+                resume,
             } => {
+                if link.hybrid {
+                    return hybrid::open(
+                        self,
+                        &dir.clone().unwrap_or_else(|| repo.into()),
+                        link.config(repo, branch, sparse, *resume, &unique_workspace())?,
+                    );
+                }
                 return self.opened(
                     &dir.clone().unwrap_or_else(|| repo.into()),
                     repo,
                     branch,
                     sparse,
                     false,
-                )
+                );
             }
             _ => {}
         }
 
         if let Some(root) = offline::find()? {
-            return offline::run(self, flow_local::Store::open(&root)?);
+            return offline::run(self, replication::open(&root)?);
         }
         let mut local = Local::find()?;
         let api = connect(&local.state.repo)?;
@@ -452,8 +536,9 @@ impl Cli {
         };
 
         match &self.command {
-            Init { .. } | Open { .. } | Import { .. } | Recover { .. } | Monitor { .. } => unreachable!(),
+            Init { .. } | Open { .. } | Import { .. } | Recover { .. } | Monitor { .. } | Agents { .. } | Activity(_) | Replicate {..} => unreachable!(),
             Sync {server:true} | Submit {server:true,..} => bail!("Already using a server checkout. Omit --server."),
+            Checkpoint | Save { replicate:true, .. } => bail!("This command requires a hybrid checkout."),
             Connect {..} | Disconnect => bail!("Connections are managed from local repositories. This checkout already uses a server."),
             Export { .. } | Backup { .. } | Doctor | Pack | Timeline { .. }
             | Workspace {action:WorkspaceCommand::Recover { .. }} =>
@@ -468,7 +553,7 @@ impl Cli {
                     // target so each new task starts from the combined result.
                     let target = target_head()?;
                     let integrated =
-                        target == ws.head || api.merge_base(&ws.head, &target)?.id == ws.head;
+                        local::common_base(&api, &ws.head, &target)?.as_ref() == Some(&ws.head);
                     api.create_workspace(&CreateWorkspace {
                         name,
                         branch: ws.branch.clone(),
@@ -816,6 +901,7 @@ mod tests {
     #[test]
     fn repeating_the_same_request_reuses_its_key() {
         let mut input = Save {
+            checkpoint: None,
             workspace: "a".into(),
             expected_head: "v1".into(),
             message: "demo".into(),

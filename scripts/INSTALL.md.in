@@ -1,4 +1,4 @@
-# Flow 0.4.1 for Linux x86-64
+# Flow 0.5.0 for Linux x86-64
 
 Run this build on Linux x86-64 with glibc 2.34 or newer and libgcc. Keep your existing version history and backups during evaluation. You do not need Rust or Git to use the included binaries.
 
@@ -55,7 +55,7 @@ Return to the extracted directory to run `docker compose stop` or `docker compos
 
 ## Use an existing deployment
 
-Set `FLOW_URL` to the trusted server URL and provide a scoped credential through `FLOW_TOKEN`. Use TLS outside loopback. Add the extracted `bin/` directory to your PATH. Run `flow open REPO` to create a working copy as a writer. Readers can use the [HTTP API](docs/protocol.md).
+Set `FLOW_URL` to the trusted server URL and provide a scoped credential through `FLOW_TOKEN`. Use TLS outside loopback. Add the extracted `bin/` directory to your PATH. Use [hybrid mode](docs/hybrid.md) with `flow open REPO --hybrid` for local saves or `flow open REPO` for direct server operation. Readers can use the [HTTP API](docs/protocol.md).
 
 ## Run the server without Docker
 

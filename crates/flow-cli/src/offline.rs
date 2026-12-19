@@ -1,7 +1,7 @@
 //! Single-writer, offline CLI. Commits, refs and operation history are owned
 //! by flow-local. Working files are never the only copy of a saved revision.
 use crate::{
-    monitor, monitored,
+    hybrid, monitor, monitored,
     reconcile::{self, changed, ResultHead},
     working, Cli, Command, FileOutput, WorkspaceCommand,
 };
@@ -237,7 +237,7 @@ fn delta(
     monitored::changes(store, old, paths, save)
 }
 
-fn inspect(store: &Store, old: &Tree, verify: bool) -> Result<monitored::Changes> {
+pub(crate) fn inspect(store: &Store, old: &Tree, verify: bool) -> Result<monitored::Changes> {
     let ticket = monitor::begin(store);
     let candidates = ticket.as_ref().filter(|_| !verify);
     let (changes, fast) = if let Some(changes) = delta(store, old, candidates, false)? {
@@ -415,11 +415,24 @@ fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree, verify: bool) ->
     } else {
         text.push_str("\nUnsaved edits. Run 'flow save MESSAGE'.");
     }
+    let link = hybrid::load(store)?;
+    let replication = link.as_ref().map(|l| l.status(store)).transpose()?;
+    let linked = link.as_ref().is_some_and(|l| &l.local_workspace == name);
+    if let (Some(link), Some(info)) = (&link, &replication) {
+        let state = info["state"].as_str().unwrap_or("unknown");
+        text.push_str(&format!(
+            "\nServer workspace {}/{} ({}) is {state}.",
+            link.repo, link.workspace, link.local_workspace
+        ));
+        if linked && state != "integrated" && phase != "conflict" {
+            text.push_str("\nUse 'flow checkpoint' for the server workspace or 'flow submit --server' for the shared branch.");
+        }
+    }
     if phase == "conflict" {
         text.push_str("\nRun 'flow conflicts' to inspect both versions.");
-    } else if phase == "saved" {
+    } else if phase == "saved" && !linked {
         text.push_str("\nRun 'flow submit' to integrate your saved work.");
-    } else if &ws.head != target {
+    } else if !linked && &ws.head != target {
         text.push_str("\nRun 'flow sync' to bring in target edits.");
     }
     let connection = crate::shared::description(store)?;
@@ -429,7 +442,7 @@ fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree, verify: bool) ->
         ));
     }
     cli.print(
-        json!({"mode":"local","connection":connection,"status":phase,"workspace":ws_value(name,ws),"target_head":target,
+        json!({"mode":"local","connection":connection,"replication":replication,"status":phase,"workspace":ws_value(name,ws),"target_head":target,
         "local_changes":edits,"conflicts":list}),
         text,
     )
@@ -482,7 +495,14 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
     let old = || Ok::<_, anyhow::Error>(store.revision(&ws.head)?.tree);
 
     match &cli.command {
-        Init { .. } | Open { .. } | Import { .. } | Recover { .. } | Monitor { .. } => {
+        Init { .. }
+        | Open { .. }
+        | Import { .. }
+        | Recover { .. }
+        | Monitor { .. }
+        | Agents { .. }
+        | Activity(_)
+        | Replicate { .. } => {
             unreachable!()
         }
         Pack => {
@@ -578,13 +598,39 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
             );
             cli.print(json!({"commit":metadata(&id,&rev),"changes":patch}), human)
         }
-        Save { message, verify } => {
+        Save {
+            message,
+            verify,
+            replicate,
+        } => {
+            let link = hybrid::load(store)?;
+            let linked = link.as_ref().is_some_and(|l| l.local_workspace == active);
+            ensure!(
+                !replicate || linked,
+                "Connect this workspace with 'flow connect REPO --hybrid' first."
+            );
             let id = save(store, &ws, &active, message, *verify)?;
+            let mut data = json!({"id":id});
+            let next = if *replicate {
+                let result = hybrid::checkpoint(store).map_err(|err|
+                    anyhow::anyhow!("Saved {id} locally. Replication failed. Retry with 'flow checkpoint'. {err:#}"))?;
+                data["replication"] = result.status(store)?;
+                format!("Checkpointed to {}/{}.", result.repo, result.workspace)
+            } else if linked {
+                "Use 'flow checkpoint' to replicate or 'flow submit --server' to publish."
+                    .to_owned()
+            } else {
+                format!("Run 'flow submit' to integrate into {}.", ws.branch)
+            };
+            cli.print(data, format!("Saved {id} in {active}. {next}"))
+        }
+        Checkpoint => {
+            let link = hybrid::checkpoint(store)?;
             cli.print(
-                json!({"id":id}),
+                link.status(store)?,
                 format!(
-                    "Saved {id} in {active}. Run 'flow submit' to integrate into {}.",
-                    ws.branch
+                    "Checkpointed to {}/{} at {}.",
+                    link.repo, link.workspace, link.remote
                 ),
             )
         }
@@ -625,10 +671,35 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
             repo,
             branch,
             create,
+            link,
+        } if link.hybrid => hybrid::link(
+            cli,
+            store,
+            link.config(repo, branch, &[], false, &crate::unique_workspace())?,
+            *create,
+        ),
+        Connect {
+            repo,
+            branch,
+            create,
+            ..
         } => crate::shared::link(cli, store, repo, branch, *create),
+        Disconnect if hybrid::load(store)?.is_some() => {
+            ensure!(
+                !crate::replication::running(&store.root)?,
+                "Run 'flow replicate stop' before disconnecting."
+            );
+            hybrid::unlink(cli, store)
+        }
         Disconnect => crate::shared::unlink(cli, store),
-        Sync { server: true } => crate::shared::exchange(cli, store, false),
-        Submit { server: true, .. } => crate::shared::exchange(cli, store, true),
+        Sync { server: true } | Submit { server: true, .. } => {
+            let submit = matches!(cli.command, Submit { .. });
+            if hybrid::load(store)?.is_some() {
+                hybrid::exchange(cli, store, submit)
+            } else {
+                crate::shared::exchange(cli, store, submit)
+            }
+        }
         Submit {
             server: false,
             target,
@@ -807,7 +878,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
             if start {
                 let tree = old()?;
                 require_clean(store, &tree)?;
-                working::transition(store, &tree, &new.head, Publication::Operation)?;
+                working::switch(store, &tree, &new.head, &name)?;
                 store.state.active = name.clone();
             }
             store.state.workspaces.insert(name.clone(), new.clone());
@@ -828,7 +899,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
                 .clone();
             let tree = old()?;
             require_clean(store, &tree)?;
-            working::transition(store, &tree, &new.head, Publication::Operation)?;
+            working::switch(store, &tree, &new.head, name)?;
             store.state.active = name.clone();
             store.persist(&format!("Switch to {name}"))?;
             cli.print(
