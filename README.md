@@ -26,11 +26,11 @@ flow history
 flow doctor
 ```
 
-**Flow 0.4.0 is experimental.** Keep your original history and independent backups while evaluating it. Local mode saves regular files, executable bits and safe relative symlinks. The online server stores regular file paths and bytes. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
+**Flow 0.4.1 is experimental.** Keep your original history and independent backups while evaluating it. Local mode saves regular files, executable bits and safe relative symlinks. The online server stores regular file paths and bytes. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
 
 Linux saves reuse unchanged tracked files when the index is safe to use. Large batches of new files go directly into compressed packs. Run `flow pack` to compact a local project manually. Once packed, use Flow 0.3 or later for that repository. See [compatibility and storage](docs/local.md#compact-a-local-project).
 
-For repeated edits in a local Linux checkout, use `flow monitor start` once and then save as usual. Check progress with `flow monitor status` and stop with `flow monitor stop`. For memory-mapped writes or external filesystem updates, use `FLOW_NO_MONITOR=1` to bypass the watcher and metadata hints. [Read the limits](docs/monitor.md#when-to-use-a-full-read) and [compare everyday edits with Git](benchmarks/MONITOR.md).
+For repeated edits in a local Linux checkout, use `flow monitor start` once and then save as usual. Check progress with `flow monitor status` and stop with `flow monitor stop`. For memory-mapped writes or external filesystem updates, use `flow save --verify "message"` or set `FLOW_NO_MONITOR=1` for the session. Both bypass the watcher and metadata hints. [Read the limits](docs/monitor.md#when-to-use-a-full-read) and [compare everyday edits with Git](benchmarks/MONITOR.md).
 
 ## Choose a workflow
 
@@ -122,7 +122,7 @@ Flow also skips new `.env`, `.env.*` (except `.env.example`), and `.git` paths. 
 - On a conflict, inspect `flow conflicts`. Read a saved side with `flow conflicts --path refunds.txt --side theirs` and redirect it outside the workspace. The other sides are `ours` and `base`. Start a fresh workspace with `flow start "Resolve refunds" --branch main`, reapply the desired edits, inspect the diff, save, and submit. The original workspace still holds your changes.
 - If policy requires review, an administrator can run `flow reviews`, inspect the proposed revision, and run `flow approve CANDIDATE`. Submit a stale candidate again against current state using a fresh `flow submit --key NEW_UNIQUE_KEY`.
 - `flow restore REV` loads an old revision into clean working files. Check the diff before saving. `flow undo` creates a compensating save for the current head relative to its first parent. Inspect the result before submitting it to the shared branch.
-- If a checkout is interrupted, preserve the working directory including `.flow/` and inspect any `.flow/recovery-*` entries. Reopen a clean workspace elsewhere and compare your files before replacing anything.
+- After an interrupted local switch or restore, run `flow status` to finish recovery. Preserve the entire working directory, including `.flow/`, if recovery reports a conflict. See [interrupted checkouts](docs/recovery.md#interrupted-checkouts). For server checkouts and older local versions, inspect `.flow/recovery-*` and compare a clean checkout before replacing anything.
 
 ## Agents and permissions
 
@@ -133,6 +133,8 @@ python3 examples/agent.py
 ```
 
 The bootstrap token grants installation-wide administrative access. Use it for provisioning. For daily use, issue separate [repository-scoped tokens](docs/protocol.md) to each person and agent. Register people with `actor_type` set to `human`. Readers can fetch revisions and files over HTTP. Opening a CLI workspace requires write access. Only the bootstrap administrator can create repositories. Human administrators can create branches and approve integrations in their repositories. Give agents only reader or writer credentials.
+
+The Flow client connects directly to HTTP and loopback endpoints. Only remote HTTPS requests use environment proxy settings. Use HTTPS outside the local machine. If an earlier client accessed a plain HTTP endpoint through an untrusted proxy, rotate the affected credentials. The client limits response bodies to 128 MiB for files and blobs, 32 MiB for JSON results and 4 MiB for errors.
 
 Restrict database and object-store access to the server. Keep credentials out of source, logs, and workspaces. If exposing the service beyond loopback, use a trusted TLS proxy and enforce network and request limits. The server does not execute arbitrary repository scripts.
 
@@ -174,7 +176,7 @@ Record the recovery project name and verify branch tips, historical revisions, a
 
 ## Build a portable release
 
-On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.4.0-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
+On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.4.1-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
 
 ## Development and verification
 

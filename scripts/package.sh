@@ -8,7 +8,7 @@ if [ "$(uname -sm)" != 'Linux x86_64' ]; then
     echo 'Build on Linux x86-64.' >&2
     exit 1
 fi
-name=flow-0.4.0-linux-x86_64
+name=flow-0.4.1-linux-x86_64
 if [ -e "$out/$name.tar.gz" ] || [ -e "$out/$name.tar.gz.sha256" ]; then
     echo 'Use an empty output directory.' >&2
     exit 1
