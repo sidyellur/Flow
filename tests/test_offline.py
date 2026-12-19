@@ -172,7 +172,7 @@ class LocalWorkflow(unittest.TestCase):
         self.assertEqual(self.flow("show", right, "bob"), b"right")
         self.flow("workspace", "remove", "default", success=False)
 
-    def test_restored_ignored_files_remain_visible_after_branch_creation(self):
+    def restore_ignored_file(self):
         self.flow("init")
         file = self.root / "generated"
         file.write_bytes(b"tracked data")
@@ -182,11 +182,28 @@ class LocalWorkflow(unittest.TestCase):
         file.unlink()
         self.save("stop tracking generated")
         self.flow("restore", with_file)
+        return file
+
+    def test_restored_ignored_files_remain_visible_after_branch_creation(self):
+        self.restore_ignored_file()
         self.flow("branch", "checkpoint")
         changes = self.data("status")["local_changes"]
         self.assertEqual([c["path"] for c in changes], ["generated"])
         restored = self.save("bring back generated")
         self.assertEqual(self.flow("show", restored, "generated"), b"tracked data")
+
+    def test_discarded_restore_does_not_track_new_ignored_files_on_return(self):
+        file = self.restore_ignored_file()
+        file.unlink()
+        self.assertEqual(self.data("status")["local_changes"], [])
+        self.flow("start", "other")
+        self.flow("switch", "default")
+        file.write_bytes(b"new local output")
+        self.assertEqual(self.data("status")["local_changes"], [])
+        (self.root / "new").touch()
+        saved = self.save("unrelated change")
+        self.flow("show", saved, "generated", success=False)
+        self.assertEqual(file.read_bytes(), b"new local output")
 
     def test_conflict_does_not_change_main(self):
         self.flow("init")

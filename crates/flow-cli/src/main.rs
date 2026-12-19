@@ -1,4 +1,5 @@
 //! Human and machine interfaces share the same authenticated client and state.
+mod bridge;
 mod local;
 mod offline;
 mod reconcile;
@@ -12,7 +13,7 @@ use std::{
     process::ExitCode,
 };
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use flow_client::{ApiError, Repository};
 use flow_core::*;
@@ -42,6 +43,16 @@ enum Command {
     Init {
         repo: Option<String>,
         dir: Option<PathBuf>,
+    },
+    /// Import Git branch history from a local path or public HTTPS URL.
+    Import {
+        source: String,
+        dir: Option<PathBuf>,
+    },
+    /// Write saved local history to a new, independent Git repository.
+    Export {
+        #[arg(long, value_name = "DEST")]
+        git: PathBuf,
     },
     /// Open an existing project. The directory defaults to ./REPO.
     Open {
@@ -273,6 +284,23 @@ impl Cli {
     fn run(&self) -> Result<()> {
         use Command::*;
         match &self.command {
+            Import { source, dir } => {
+                let dest = match dir {
+                    Some(dir) => dir.clone(),
+                    None => {
+                        let name = std::path::Path::new(source)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("project");
+                        PathBuf::from(format!(
+                            "{}-flow",
+                            name.strip_suffix(".git").unwrap_or(name)
+                        ))
+                    }
+                };
+                let result = bridge::import(source, &dest)?;
+                return self.print(&result,format!("Imported {} Git commits into {}. Run 'flow history' there to inspect them.",result["commits"],dest.display()));
+            }
             Init { repo: None, .. } => return offline::init(self),
             Init {
                 repo: Some(repo),
@@ -320,7 +348,8 @@ impl Cli {
         };
 
         match &self.command {
-            Init { .. } | Open { .. } => unreachable!(),
+            Init { .. } | Open { .. } | Import { .. } => unreachable!(),
+            Export { .. } => bail!("Git export requires a local Flow repository."),
             Start { task, branch } => {
                 local.clean()?;
                 let name = slug(task)?;

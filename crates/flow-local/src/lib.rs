@@ -17,6 +17,11 @@ pub const REGULAR: u32 = 0o100644;
 pub const EXECUTABLE: u32 = 0o100755;
 pub const SYMLINK: u32 = 0o120000;
 const MAX_METADATA: usize = 256 * 1024 * 1024;
+const FORMAT: u32 = 1;
+const CHUNK_ENTRIES: usize = 1024;
+const CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CHUNKS: usize = 32768;
+const INDEX_BYTES: usize = MAX_CHUNKS * 68;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +45,28 @@ pub struct Revision {
     pub git: Option<String>,
 }
 
+/// The header always has constant-size snapshot linkage. The two-level
+/// representation has no recursive pointers and bounds decompression work.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Snapshot {
+    Empty,
+    Single(String),
+    Index(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    format: u32,
+    parents: Vec<String>,
+    author: String,
+    timestamp: i64,
+    message: String,
+    git: Option<String>,
+    snapshot: Snapshot,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
@@ -58,6 +85,7 @@ pub struct State {
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Operation {
+    pub format: u32,
     pub previous: Option<String>,
     pub timestamp: i64,
     pub message: String,
@@ -368,14 +396,17 @@ impl Store {
     }
 
     fn read_object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+        self.read_limited(kind, id, limit(kind))
+    }
+
+    fn read_limited(&self, kind: &str, id: &str, max: usize) -> Result<Vec<u8>> {
         let path = self.path(kind, id, false)?;
         regular(&path)?;
         let mut bytes = Vec::new();
-        let limit = limit(kind);
         let mut decoder = zstd::stream::Decoder::new(File::open(path)?)?;
         decoder.window_log_max(27)?;
-        decoder.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= limit, "{kind} object exceeds size limit");
+        decoder.take(max as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= max, "{kind} object exceeds size limit");
         ensure!(
             blake3::hash(&bytes).to_hex().as_str() == id,
             "corrupt {kind} object {id}"
@@ -404,7 +435,13 @@ impl Store {
             zstd::stream::copy_encode(bytes, file.as_file_mut(), 3)?;
         }
         file.as_file().sync_all()?;
-        file.persist_noclobber(&path)?;
+        match file.persist_noclobber(&path) {
+            Ok(_) => (),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                self.read_object(kind, &id)?;
+            }
+            Err(e) => return Err(e.error.into()),
+        }
         sync(path.parent().unwrap())?;
         Ok(id)
     }
@@ -420,17 +457,124 @@ impl Store {
         validate_revision(rev)?;
         self.check_links("revisions", rev.parents.iter())?;
         self.check_links("blobs", rev.tree.values().map(|e| &e.hash).chain(&rev.git))?;
-        self.put_object("revisions", &serde_json::to_vec(rev)?)
+        let header = Header {
+            format: FORMAT,
+            parents: rev.parents.clone(),
+            author: rev.author.clone(),
+            timestamp: rev.timestamp,
+            message: rev.message.clone(),
+            git: rev.git.clone(),
+            snapshot: self.write_tree(&rev.tree)?,
+        };
+        self.put_object("revisions", &serde_json::to_vec(&header)?)
     }
 
-    pub fn revision(&self, id: &str) -> Result<Revision> {
-        let rev = serde_json::from_slice(&self.read_object("revisions", id)?)?;
+    // Boundaries depend on paths rather than positions or file contents.
+    // An edit changes one chunk. Adding or removing a file usually changes one
+    // or two chunks without shifting the entire remainder of the manifest.
+    fn write_tree(&self, tree: &Tree) -> Result<Snapshot> {
+        let mut ids = Vec::new();
+        let mut chunk = Vec::new();
+        let mut total = 0;
+        for (i, (path, entry)) in tree.iter().enumerate() {
+            chunk.push((path, entry));
+            if i + 1 == tree.len()
+                || chunk.len() == CHUNK_ENTRIES
+                || (chunk.len() >= 128 && blake3::hash(path.as_bytes()).as_bytes()[0] == 0)
+            {
+                let bytes = serde_json::to_vec(&chunk)?;
+                total += bytes.len();
+                ensure!(
+                    bytes.len() <= CHUNK_BYTES && total <= MAX_METADATA && ids.len() < MAX_CHUNKS,
+                    "snapshot exceeds metadata limits"
+                );
+                ids.push(self.put_blob(&bytes)?);
+                chunk.clear();
+            }
+        }
+        Ok(match ids.len() {
+            0 => Snapshot::Empty,
+            1 => Snapshot::Single(ids.pop().unwrap()),
+            _ => Snapshot::Index(self.put_blob(&serde_json::to_vec(&ids)?)?),
+        })
+    }
+
+    fn read_tree(&self, snapshot: Snapshot) -> Result<Tree> {
+        let ids = match snapshot {
+            Snapshot::Empty => return Ok(Tree::new()),
+            Snapshot::Single(id) => vec![id],
+            Snapshot::Index(id) => {
+                let ids: Vec<String> =
+                    serde_json::from_slice(&self.read_limited("blobs", &id, INDEX_BYTES)?)?;
+                ensure!(
+                    (2..=MAX_CHUNKS).contains(&ids.len()),
+                    "invalid snapshot chunk count"
+                );
+                ids
+            }
+        };
+        let mut tree = Tree::new();
+        let mut budget = MAX_METADATA;
+        for id in ids {
+            let bytes = self.read_limited("blobs", &id, CHUNK_BYTES.min(budget))?;
+            budget -= bytes.len();
+            let chunk: Vec<(String, Entry)> = serde_json::from_slice(&bytes)?;
+            ensure!(
+                (1..=CHUNK_ENTRIES).contains(&chunk.len()),
+                "invalid snapshot chunk"
+            );
+            for (path, entry) in chunk {
+                if let Some((previous, _)) = tree.last_key_value() {
+                    ensure!(previous < &path, "duplicate or out-of-order snapshot path");
+                }
+                tree.insert(path, entry);
+            }
+        }
+        validate_tree(&tree)?;
+        Ok(tree)
+    }
+
+    fn header(&self, id: &str) -> Result<(Revision, Snapshot)> {
+        let h: Header = serde_json::from_slice(&self.read_object("revisions", id)?)?;
+        ensure!(
+            h.format == FORMAT,
+            "unsupported local revision format {}",
+            h.format
+        );
+        if let Snapshot::Single(id) | Snapshot::Index(id) = &h.snapshot {
+            validate_hash(id)?;
+        }
+        let rev = Revision {
+            parents: h.parents,
+            author: h.author,
+            timestamp: h.timestamp,
+            message: h.message,
+            git: h.git,
+            tree: Tree::new(),
+        };
         validate_revision(&rev)?;
-        Ok(rev)
+        Ok((rev, h.snapshot))
+    }
+
+    /// Metadata only. The returned tree is empty, even when files are present.
+    pub fn summary(&self, id: &str) -> Result<Revision> {
+        Ok(self.header(id)?.0)
+    }
+
+    /// Verify the revision and all parts of its snapshot before returning it.
+    pub fn revision(&self, id: &str) -> Result<Revision> {
+        let (mut revision, snapshot) = self.header(id)?;
+        revision.tree = self.read_tree(snapshot)?;
+        Ok(revision)
     }
 
     pub fn operation(&self, id: &str) -> Result<Operation> {
         let op: Operation = serde_json::from_slice(&self.read_object("operations", id)?)?;
+        ensure!(
+            op.format == FORMAT,
+            "unsupported local operation format {}",
+            op.format
+        );
         validate_state(&op.state)?;
         if let Some(previous) = &op.previous {
             validate_hash(previous)?;
@@ -464,6 +608,7 @@ impl Store {
                 .chain(self.state.workspaces.values().map(|w| &w.head)),
         )?;
         let op = Operation {
+            format: FORMAT,
             previous: (!self.head.is_empty()).then(|| self.head.clone()),
             timestamp: now()?,
             message: message.into(),
@@ -561,7 +706,7 @@ mod tests {
             Some(initial.as_str())
         );
         assert_eq!(db.objects("operations")?.len(), 2);
-        assert_eq!(db.objects("blobs")?.len(), 3);
+        assert_eq!(db.objects("blobs")?.len(), 4); // 3 payloads + one manifest
         assert_eq!(db.objects("revisions")?.len(), 2);
         assert_eq!(db.revision(&id)?, revision);
         assert_eq!(db.blob(&hash)?, b"file\0data");
@@ -604,6 +749,70 @@ mod tests {
         rev.git = None;
         rev.parents.push("f".repeat(64));
         assert!(db.put_revision(&rev).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_edit_reuses_unchanged_chunks_and_summary_skips_trees() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::init(dir.path())?;
+        let mut original = db.revision(&db.state.branches["main"])?;
+        let entry = Entry {
+            hash: db.put_blob(b"before")?,
+            mode: REGULAR,
+        };
+        original.tree = (0..4096)
+            .map(|i| (format!("item-{i:05}"), entry.clone()))
+            .collect();
+        let first = db.put_revision(&original)?;
+        let mut rev = original.clone();
+        rev.parents = vec![first.clone()];
+        rev.tree.get_mut("item-01000").unwrap().hash = db.put_blob(b"after")?;
+        let before = db.objects("blobs")?.len();
+        let second = db.put_revision(&rev)?;
+        // One changed chunk and a new index. The remaining chunks are shared.
+        assert_eq!(db.objects("blobs")?.len(), before + 2);
+        assert_eq!(db.revision(&first)?, original);
+        assert_eq!(db.revision(&second)?, rev);
+        let Snapshot::Index(index) = db.header(&second)?.1 else {
+            panic!("expected chunked snapshot");
+        };
+        let index_path = db.path("blobs", &index, false)?;
+        fs::write(index_path, b"damaged")?;
+        assert!(db.revision(&second).is_err());
+        rev.tree.clear();
+        assert_eq!(db.summary(&second)?, rev);
+        assert_eq!(db.revision(&first)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_chunk_indexes_fail_without_recursing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::init(dir.path())?;
+        let entry = Entry {
+            hash: db.put_blob(b"valid")?,
+            mode: REGULAR,
+        };
+        let chunk = db.put_blob(&serde_json::to_vec(&[("path", entry)])?)?;
+        let repeated = db.put_blob(&serde_json::to_vec(&[&chunk, &chunk])?)?;
+        assert!(db.read_tree(Snapshot::Index(repeated.clone())).is_err());
+        let nested = db.put_blob(&serde_json::to_vec(&[&repeated, &repeated])?)?;
+        assert!(db.read_tree(Snapshot::Index(nested)).is_err());
+        assert!(db.read_tree(Snapshot::Index(db.put_blob(b"[]")?)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_concurrent_uploads_converge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::init(dir.path())?;
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| db.put_blob(b"same").unwrap());
+            }
+        });
+        assert_eq!(db.objects("blobs")?.len(), 1);
         Ok(())
     }
 

@@ -44,7 +44,7 @@ pub fn contains(store: &Store, head: &str, ancestor: &str) -> Result<bool> {
             return Ok(true);
         }
         if seen.insert(id.clone()) {
-            todo.extend(store.revision(&id)?.parents);
+            todo.extend(store.summary(&id)?.parents);
         }
     }
     Ok(false)
@@ -66,7 +66,7 @@ fn base(store: &Store, ours: &str, theirs: &str) -> Result<String> {
             let (flags, parents) = match graph.entry(id) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    let parents = store.revision(e.key())?.parents;
+                    let parents = store.summary(e.key())?.parents;
                     e.insert((0, parents))
                 }
             };

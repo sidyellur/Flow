@@ -94,6 +94,12 @@ fn require_clean(store: &Store, old: &Tree) -> Result<()> {
     if let Some(p) = changed(old, &scan(store, old, false)?).first() {
         bail!("Local edits at {p}. Save or move them before continuing.");
     }
+    // The user may have manually reverted the entire restore. Do not let an
+    // old hint accidentally track ignored build output on a subsequent visit.
+    let hint = store.root.join(".flow/restored.json");
+    if hint.try_exists()? {
+        fs::remove_file(hint)?;
+    }
     Ok(())
 }
 
@@ -128,7 +134,11 @@ fn history(cli: &Cli, store: &Store, head: &str, limit: usize, path: Option<&str
         if !seen.insert(id.clone()) {
             continue;
         }
-        let rev = store.revision(&id)?;
+        let rev = if path.is_some() {
+            store.revision(&id)?
+        } else {
+            store.summary(&id)?
+        };
         todo.extend(rev.parents.iter().cloned());
         if let Some(p) = path {
             if rev.tree.get(p) == parent_tree(store, &rev)?.get(p) {
@@ -305,7 +315,25 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
     let old = || Ok::<_, anyhow::Error>(store.revision(&ws.head)?.tree);
 
     match &cli.command {
-        Init { .. } | Open { .. } => unreachable!(),
+        Init { .. } | Open { .. } | Import { .. } => unreachable!(),
+        Export { git } => {
+            let result = crate::bridge::export(store, git)?;
+            let mut info = format!(
+                "Exported {} saved commits to {}. Unsaved edits stay in Flow.",
+                result["commits"],
+                git.display()
+            );
+            if result["workspace_branches"]
+                .as_object()
+                .is_some_and(|map| !map.is_empty())
+            {
+                info.push_str(&format!(
+                    "\nAdditional workspace branches\n{}",
+                    serde_json::to_string_pretty(&result["workspace_branches"])?
+                ));
+            }
+            cli.print(result, info)
+        }
         Approve { .. } | Reviews => bail!(
             "Review policy belongs to a shared server. Run this command from a server checkout."
         ),
