@@ -1,0 +1,71 @@
+name: Flow CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: flow_test
+          POSTGRES_USER: flow
+          POSTGRES_PASSWORD: test_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U flow -d flow_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgres://flow:test_only@127.0.0.1:5432/flow_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --workspace
+      - name: CLI, HTTP, concurrency and crash recovery
+        env:
+          FLOW_SERVER: target/debug/flow-server
+          FLOW_BIN: target/debug/flow
+          FLOW_DATA: ${{ runner.temp }}/flow-test
+        run: |
+          export FLOW_TOKEN=$(openssl rand -hex 32)
+          python3 -m unittest discover -s tests -v
+      - name: Smoke test a clean deployment and restore into fresh volumes
+        env:
+          FLOW_BIN: target/debug/flow
+        run: |
+          scripts/setup.sh
+          docker compose config -q
+          docker compose up --build --detach --wait
+          export FLOW_TOKEN=$(sed -n 's/^FLOW_TOKEN=//p' .env)
+          python3 scripts/smoke.py --record "$RUNNER_TEMP/expected.json"
+          python3 examples/agent.py
+          python3 tests/source_roundtrip.py
+          docker compose stop server
+          scripts/backup.sh "$RUNNER_TEMP/backup"
+
+          export COMPOSE_PROJECT_NAME=flow-recovery FLOW_PORT=13000
+          docker compose build server
+          docker compose up --detach --wait db
+          scripts/restore.sh "$RUNNER_TEMP/backup"
+          docker compose up --detach --wait
+          export FLOW_URL=http://127.0.0.1:13000
+          python3 scripts/smoke.py --verify "$RUNNER_TEMP/expected.json"

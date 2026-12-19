@@ -1,0 +1,412 @@
+{
+  "repo": "pilot-c29bbd2e38f944c18925b5b7e0ca40e0",
+  "files": 1000,
+  "edits": 30,
+  "verified": true,
+  "git": "git version 2.56.1",
+  "flow": "flow 0.1.0",
+  "summary": {
+    "git": {
+      "status": {
+        "median_ms": 5.131,
+        "p95_ms": 12.047
+      },
+      "save": {
+        "median_ms": 10.762,
+        "p95_ms": 15.723
+      },
+      "publish": {
+        "median_ms": 22.553,
+        "p95_ms": 28.363
+      },
+      "total": {
+        "median_ms": 39.431,
+        "p95_ms": 55.548
+      }
+    },
+    "flow": {
+      "status": {
+        "median_ms": 15.17,
+        "p95_ms": 30.843
+      },
+      "save": {
+        "median_ms": 25.34,
+        "p95_ms": 46.628
+      },
+      "publish": {
+        "median_ms": 18.666,
+        "p95_ms": 29.123
+      },
+      "total": {
+        "median_ms": 59.075,
+        "p95_ms": 100.591
+      }
+    }
+  },
+  "samples_ms": {
+    "git": [
+      {
+        "status": 13.512,
+        "save": 20.994,
+        "publish": 27.114,
+        "total": 61.62
+      },
+      {
+        "status": 6.699,
+        "save": 12.928,
+        "publish": 27.453,
+        "total": 47.08
+      },
+      {
+        "status": 5.146,
+        "save": 10.265,
+        "publish": 26.199,
+        "total": 41.61
+      },
+      {
+        "status": 7.589,
+        "save": 10.49,
+        "publish": 24.369,
+        "total": 42.448
+      },
+      {
+        "status": 5.272,
+        "save": 10.869,
+        "publish": 22.437,
+        "total": 38.578
+      },
+      {
+        "status": 8.076,
+        "save": 12.291,
+        "publish": 24.122,
+        "total": 44.489
+      },
+      {
+        "status": 9.393,
+        "save": 12.722,
+        "publish": 21.137,
+        "total": 43.252
+      },
+      {
+        "status": 8.036,
+        "save": 15.723,
+        "publish": 31.789,
+        "total": 55.548
+      },
+      {
+        "status": 5.032,
+        "save": 12.425,
+        "publish": 28.363,
+        "total": 45.82
+      },
+      {
+        "status": 6.84,
+        "save": 11.429,
+        "publish": 22.958,
+        "total": 41.227
+      },
+      {
+        "status": 6.43,
+        "save": 12.353,
+        "publish": 17.664,
+        "total": 36.447
+      },
+      {
+        "status": 4.763,
+        "save": 9.223,
+        "publish": 18.953,
+        "total": 32.939
+      },
+      {
+        "status": 4.535,
+        "save": 8.976,
+        "publish": 23.157,
+        "total": 36.668
+      },
+      {
+        "status": 12.047,
+        "save": 12.254,
+        "publish": 24.806,
+        "total": 49.107
+      },
+      {
+        "status": 4.534,
+        "save": 10.791,
+        "publish": 22.668,
+        "total": 37.993
+      },
+      {
+        "status": 5.977,
+        "save": 10.91,
+        "publish": 24.138,
+        "total": 41.025
+      },
+      {
+        "status": 4.181,
+        "save": 8.856,
+        "publish": 19.273,
+        "total": 32.31
+      },
+      {
+        "status": 4.58,
+        "save": 9.818,
+        "publish": 20.894,
+        "total": 35.292
+      },
+      {
+        "status": 4.774,
+        "save": 9.254,
+        "publish": 18.955,
+        "total": 32.983
+      },
+      {
+        "status": 4.72,
+        "save": 9.366,
+        "publish": 22.801,
+        "total": 36.887
+      },
+      {
+        "status": 4.048,
+        "save": 9.04,
+        "publish": 20.691,
+        "total": 33.779
+      },
+      {
+        "status": 4.799,
+        "save": 9.631,
+        "publish": 23.113,
+        "total": 37.543
+      },
+      {
+        "status": 4.069,
+        "save": 9.994,
+        "publish": 21.828,
+        "total": 35.891
+      },
+      {
+        "status": 4.911,
+        "save": 10.734,
+        "publish": 27.247,
+        "total": 42.892
+      },
+      {
+        "status": 5.011,
+        "save": 13.799,
+        "publish": 20.18,
+        "total": 38.99
+      },
+      {
+        "status": 5.116,
+        "save": 9.236,
+        "publish": 20.606,
+        "total": 34.958
+      },
+      {
+        "status": 4.932,
+        "save": 8.678,
+        "publish": 21.374,
+        "total": 34.984
+      },
+      {
+        "status": 6.47,
+        "save": 11.092,
+        "publish": 22.31,
+        "total": 39.872
+      },
+      {
+        "status": 8.501,
+        "save": 15.502,
+        "publish": 21.917,
+        "total": 45.92
+      },
+      {
+        "status": 7.973,
+        "save": 10.569,
+        "publish": 22.414,
+        "total": 40.956
+      }
+    ],
+    "flow": [
+      {
+        "status": 25.167,
+        "save": 46.628,
+        "publish": 28.796,
+        "total": 100.591
+      },
+      {
+        "status": 24.787,
+        "save": 38.797,
+        "publish": 25.806,
+        "total": 89.39
+      },
+      {
+        "status": 25.946,
+        "save": 30.226,
+        "publish": 36.431,
+        "total": 92.603
+      },
+      {
+        "status": 27.748,
+        "save": 35.773,
+        "publish": 23.574,
+        "total": 87.095
+      },
+      {
+        "status": 21.938,
+        "save": 29.942,
+        "publish": 19.835,
+        "total": 71.715
+      },
+      {
+        "status": 15.966,
+        "save": 28.07,
+        "publish": 22.118,
+        "total": 66.154
+      },
+      {
+        "status": 23.741,
+        "save": 31.863,
+        "publish": 22.519,
+        "total": 78.123
+      },
+      {
+        "status": 17.102,
+        "save": 36.746,
+        "publish": 27.988,
+        "total": 81.836
+      },
+      {
+        "status": 30.843,
+        "save": 37.138,
+        "publish": 25.928,
+        "total": 93.909
+      },
+      {
+        "status": 15.308,
+        "save": 26.546,
+        "publish": 22.853,
+        "total": 64.707
+      },
+      {
+        "status": 21.503,
+        "save": 22.353,
+        "publish": 16.262,
+        "total": 60.118
+      },
+      {
+        "status": 12.597,
+        "save": 25.508,
+        "publish": 17.08,
+        "total": 55.185
+      },
+      {
+        "status": 17.253,
+        "save": 25.247,
+        "publish": 28.08,
+        "total": 70.58
+      },
+      {
+        "status": 189.984,
+        "save": 83.461,
+        "publish": 29.123,
+        "total": 302.568
+      },
+      {
+        "status": 18.128,
+        "save": 33.383,
+        "publish": 22.213,
+        "total": 73.724
+      },
+      {
+        "status": 15.032,
+        "save": 30.888,
+        "publish": 17.964,
+        "total": 63.884
+      },
+      {
+        "status": 14.137,
+        "save": 25.434,
+        "publish": 18.46,
+        "total": 58.031
+      },
+      {
+        "status": 12.779,
+        "save": 19.332,
+        "publish": 18.872,
+        "total": 50.983
+      },
+      {
+        "status": 13.822,
+        "save": 18.595,
+        "publish": 14.58,
+        "total": 46.997
+      },
+      {
+        "status": 10.578,
+        "save": 21.537,
+        "publish": 15.635,
+        "total": 47.75
+      },
+      {
+        "status": 16.211,
+        "save": 18.929,
+        "publish": 15.44,
+        "total": 50.58
+      },
+      {
+        "status": 11.607,
+        "save": 21.532,
+        "publish": 21.424,
+        "total": 54.563
+      },
+      {
+        "status": 11.592,
+        "save": 20.396,
+        "publish": 14.957,
+        "total": 46.945
+      },
+      {
+        "status": 10.917,
+        "save": 19.191,
+        "publish": 15.542,
+        "total": 45.65
+      },
+      {
+        "status": 13.857,
+        "save": 21.786,
+        "publish": 15.411,
+        "total": 51.054
+      },
+      {
+        "status": 11.8,
+        "save": 18.9,
+        "publish": 15.527,
+        "total": 46.227
+      },
+      {
+        "status": 12.656,
+        "save": 24.157,
+        "publish": 16.17,
+        "total": 52.983
+      },
+      {
+        "status": 11.615,
+        "save": 23.037,
+        "publish": 17.156,
+        "total": 51.808
+      },
+      {
+        "status": 12.249,
+        "save": 20.206,
+        "publish": 15.478,
+        "total": 47.933
+      },
+      {
+        "status": 12.493,
+        "save": 20.847,
+        "publish": 17.403,
+        "total": 50.743
+      }
+    ]
+  }
+}

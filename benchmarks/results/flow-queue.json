@@ -1,0 +1,91 @@
+{
+  "system": "flow",
+  "files": 100000,
+  "agents": 100,
+  "submit_workers": 1,
+  "unique_seed_blobs": 1000,
+  "rounds": [
+    {
+      "round": 1,
+      "open_and_read": {
+        "elapsed_s": 0.34407,
+        "ops_s": 290.64,
+        "median_ms": 228.027,
+        "p95_ms": 324.084
+      },
+      "save": {
+        "elapsed_s": 0.58534,
+        "ops_s": 170.84,
+        "median_ms": 480.243,
+        "p95_ms": 571.613
+      },
+      "submit": {
+        "elapsed_s": 0.92541,
+        "ops_s": 108.06,
+        "median_ms": 7.149,
+        "p95_ms": 20.529
+      },
+      "phase_total_s": 1.85482,
+      "integrated_per_s": 48.52,
+      "integrated": 90,
+      "conflicts": 10,
+      "retries": 0,
+      "http_body_bytes": 122210,
+      "http_requests": 500,
+      "allocated_open_delta_bytes": {
+        "objects_allocated": 0,
+        "pg_database_size": 16384
+      },
+      "allocated_total_delta_bytes": {
+        "objects_allocated": 425984,
+        "pg_database_size": 1769472
+      },
+      "verified": true
+    },
+    {
+      "round": 2,
+      "open_and_read": {
+        "elapsed_s": 0.67745,
+        "ops_s": 147.61,
+        "median_ms": 405.749,
+        "p95_ms": 657.38
+      },
+      "save": {
+        "elapsed_s": 0.19184,
+        "ops_s": 521.26,
+        "median_ms": 133.732,
+        "p95_ms": 182.712
+      },
+      "submit": {
+        "elapsed_s": 0.94335,
+        "ops_s": 106.01,
+        "median_ms": 7.108,
+        "p95_ms": 27.97
+      },
+      "phase_total_s": 1.81264,
+      "integrated_per_s": 49.65,
+      "integrated": 90,
+      "conflicts": 10,
+      "retries": 0,
+      "http_body_bytes": 122210,
+      "http_requests": 500,
+      "allocated_open_delta_bytes": {
+        "objects_allocated": 0,
+        "pg_database_size": 8192
+      },
+      "allocated_total_delta_bytes": {
+        "objects_allocated": 409600,
+        "pg_database_size": 1769472
+      },
+      "verified": true
+    }
+  ],
+  "repo": "bench-5772009197074e1a942b8727ce7712c7",
+  "seed_s": 2.7421,
+  "seed_upload_workers": 8,
+  "seed_upload_s": 1.0726,
+  "seed_disk_bytes": {
+    "objects_allocated": 153149440,
+    "pg_database_size": 63329971
+  }
+}

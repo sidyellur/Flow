@@ -1,0 +1,84 @@
+{
+  "system": "git-bare",
+  "files": 100000,
+  "agents": 100,
+  "submit_workers": 1,
+  "unique_seed_blobs": 1000,
+  "rounds": [
+    {
+      "round": 1,
+      "open_and_read": {
+        "elapsed_s": 0.19963,
+        "ops_s": 500.92,
+        "median_ms": 139.324,
+        "p95_ms": 193.332
+      },
+      "save": {
+        "elapsed_s": 0.72797,
+        "ops_s": 137.37,
+        "median_ms": 639.324,
+        "p95_ms": 691.462
+      },
+      "submit": {
+        "elapsed_s": 0.77671,
+        "ops_s": 128.75,
+        "median_ms": 7.946,
+        "p95_ms": 9.598
+      },
+      "phase_total_s": 1.70431,
+      "integrated_per_s": 52.81,
+      "integrated": 90,
+      "conflicts": 10,
+      "retries": 0,
+      "http_body_bytes": 0,
+      "http_requests": 0,
+      "allocated_open_delta_bytes": {
+        "git_allocated": 409600
+      },
+      "allocated_total_delta_bytes": {
+        "git_allocated": 4341760
+      },
+      "verified": true
+    },
+    {
+      "round": 2,
+      "open_and_read": {
+        "elapsed_s": 0.28035,
+        "ops_s": 356.7,
+        "median_ms": 217.803,
+        "p95_ms": 274.005
+      },
+      "save": {
+        "elapsed_s": 0.98159,
+        "ops_s": 101.88,
+        "median_ms": 960.061,
+        "p95_ms": 977.061
+      },
+      "submit": {
+        "elapsed_s": 0.82074,
+        "ops_s": 121.84,
+        "median_ms": 8.338,
+        "p95_ms": 10.285
+      },
+      "phase_total_s": 2.08268,
+      "integrated_per_s": 43.21,
+      "integrated": 90,
+      "conflicts": 10,
+      "retries": 0,
+      "http_body_bytes": 0,
+      "http_requests": 0,
+      "allocated_open_delta_bytes": {
+        "git_allocated": 417792
+      },
+      "allocated_total_delta_bytes": {
+        "git_allocated": 3424256
+      },
+      "verified": true
+    }
+  ],
+  "version": "git version 2.56.1",
+  "seed_s": 0.7862,
+  "seed_disk_bytes": {
+    "git_allocated": 512000
+  }
+}

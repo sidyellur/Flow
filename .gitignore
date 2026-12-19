@@ -1,0 +1,10 @@
+/target/
+.env
+.env.*
+!.env.example
+.flow
+.flow-data/
+__pycache__/
+*.pyc
+metadata.dump
+objects.tar
