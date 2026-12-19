@@ -42,6 +42,7 @@ pub fn init(cli: &Cli) -> Result<()> {
         "Already inside a Flow checkout. Run 'flow status' or choose another directory."
     );
     let store = Store::init(&root)?;
+    auto_backup(cli, Ok(&store));
     cli.print(json!({"mode":"local","head":store.state.workspaces["default"].head,"branch":"main","root":root}),
         format!("Initialized local Flow repository in {}. Review 'flow status' before saving.", root.display()))
 }
@@ -77,21 +78,32 @@ fn cached<T: serde::de::DeserializeOwned>(store: &Store, name: &str) -> Result<O
     Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
 }
 
+enum Scan {
+    Inspect,
+    Verify,
+    Save,
+}
+
 // Explicitly restored files stay visible even if a later ignore rule would
 // hide them. This hint never supplies content, only previously tracked names.
-fn scan(store: &Store, old: &Tree, save: bool) -> Result<Tree> {
+fn scan(store: &Store, old: &Tree, mode: Scan) -> Result<Tree> {
+    let collect = |tracked: &Tree| match mode {
+        Scan::Inspect => working::inspect(store, tracked),
+        Scan::Verify => working::scan(store, tracked, false),
+        Scan::Save => working::scan(store, tracked, true),
+    };
     if let Some((name, head, rev)) = cached::<(String, String, String)>(store, "restored.json")? {
         if name == store.state.active && head == store.state.workspaces[&name].head {
             let mut tracked = store.revision(&rev)?.tree;
             tracked.extend(old.clone());
-            return working::scan(store, &tracked, save);
+            return collect(&tracked);
         }
     }
-    working::scan(store, old, save)
+    collect(old)
 }
 
 fn require_clean(store: &Store, old: &Tree) -> Result<()> {
-    if let Some(p) = changed(old, &scan(store, old, false)?).first() {
+    if let Some(p) = changed(old, &scan(store, old, Scan::Verify)?).first() {
         bail!("Local edits at {p}. Save or move them before continuing.");
     }
     // The user may have manually reverted the entire restore. Do not let an
@@ -194,7 +206,7 @@ fn kind(old: &Tree, new: &Tree, path: &str) -> &'static str {
 }
 
 fn diff(cli: &Cli, store: &Store, old: &Tree) -> Result<()> {
-    let new = scan(store, old, false)?;
+    let new = scan(store, old, Scan::Inspect)?;
     let mut out = String::new();
     let mut rows = Vec::new();
     for path in changed(old, &new) {
@@ -259,7 +271,7 @@ fn integrate(store: &Store, ours: &str, theirs: &str, submitting: bool) -> Resul
 
 fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree) -> Result<()> {
     let target = &store.state.branches[&ws.branch];
-    let files = scan(store, old, false)?;
+    let files = scan(store, old, Scan::Inspect)?;
     let list = conflicts(store)?;
     let phase = if !list.is_empty() {
         "conflict"
@@ -298,8 +310,28 @@ fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree) -> Result<()> {
     )
 }
 
+// Backups run after publication. A full backup volume must never make a
+// caller believe the save itself failed and retry the operation.
+pub fn auto_backup(cli: &Cli, store: Result<&Store>) {
+    if let Err(e) = store.and_then(crate::safety::auto_backup) {
+        if cli.json {
+            eprintln!(
+                "{}",
+                json!({"code":"backup_warning","message":format!("Changes saved, automatic backup failed. {e:#}"),"retryable":false})
+            );
+        } else {
+            eprintln!("Flow saved the operation. Automatic backup failed. {e:#}\nRun 'flow backup PATH' to back up manually.");
+        }
+    }
+}
+
 pub fn run(cli: &Cli, mut store: Store) -> Result<()> {
-    dispatch(cli, &mut store)
+    let before = store.head().to_owned();
+    let result = dispatch(cli, &mut store);
+    if before != store.head() {
+        auto_backup(cli, Ok(&store));
+    }
+    result
 }
 
 fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
@@ -315,7 +347,46 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
     let old = || Ok::<_, anyhow::Error>(store.revision(&ws.head)?.tree);
 
     match &cli.command {
-        Init { .. } | Open { .. } | Import { .. } => unreachable!(),
+        Init { .. } | Open { .. } | Import { .. } | Recover { .. } => unreachable!(),
+        Doctor => {
+            let report = crate::safety::doctor(store)?;
+            cli.print(&report,format!("Verified {} operations, {} revisions and {} blobs across {} branches and {} workspaces.",
+                report.operations, report.revisions, report.blobs, report.branches, report.workspaces))
+        }
+        Backup { destination } => {
+            let report = crate::safety::backup(store, destination)?;
+            cli.print(
+                &report,
+                format!(
+                    "Backed up {} saved revisions to {}. Unsaved files are excluded.",
+                    report.revisions,
+                    destination.display()
+                ),
+            )
+        }
+        Timeline { limit } => {
+            ensure!(
+                (1..=10000).contains(limit),
+                "Use a timeline limit from 1 to 10000."
+            );
+            let events = crate::safety::timeline(store, *limit)?;
+            let lines = events
+                .iter()
+                .map(|e| format!("{}  {}  {}", e.id, e.timestamp, e.message))
+                .collect::<Vec<_>>();
+            cli.print(events, lines.join("\n"))
+        }
+        Workspace {
+            action: WorkspaceCommand::Recover { name },
+        } => {
+            let head = crate::safety::restore_workspace(store, name)?;
+            cli.print(
+                json!({"name":name,"head":head}),
+                format!(
+                    "Recovered {name} at {head}. Run 'flow switch {name}' to see the saved files."
+                ),
+            )
+        }
         Export { git } => {
             let result = crate::bridge::export(store, git)?;
             let mut info = format!(
@@ -363,7 +434,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
         }
         Save { message } => {
             let tree = old()?;
-            let files = scan(store, &tree, true)?;
+            let files = scan(store, &tree, Scan::Save)?;
             ensure!(files != tree, "No local edits to save. Run 'flow status'.");
             let id = reconcile::record(store, vec![ws.head], files, message)?;
             store.state.workspaces.get_mut(&active).unwrap().head = id.clone();

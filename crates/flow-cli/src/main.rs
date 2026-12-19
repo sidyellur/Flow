@@ -3,6 +3,7 @@ mod bridge;
 mod local;
 mod offline;
 mod reconcile;
+mod safety;
 mod tree;
 mod working;
 
@@ -53,6 +54,20 @@ enum Command {
     Export {
         #[arg(long, value_name = "DEST")]
         git: PathBuf,
+    },
+    /// Check local history, object integrity and workspace references.
+    Doctor,
+    /// Save a verified archive of local history outside the working copy.
+    Backup { destination: PathBuf },
+    /// Reopen a trusted local backup in a new directory.
+    Recover {
+        archive: PathBuf,
+        destination: PathBuf,
+    },
+    /// List recent local operations, including workspace removals.
+    Timeline {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Open an existing project. The directory defaults to ./REPO.
     Open {
@@ -135,6 +150,10 @@ enum Command {
 
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// Recover a removed local workspace without changing files.
+    Recover {
+        name: String,
+    },
     Create {
         name: String,
         #[arg(long)]
@@ -236,7 +255,19 @@ impl Cli {
             writeln!(sink)?;
             sink.flush()?;
         } else {
-            println!("{human}");
+            // Treat commit messages and author names from imported projects as data.
+            let safe: String = human
+                .to_string()
+                .chars()
+                .map(|c| {
+                    if c.is_control() && !matches!(c, '\n' | '\t') {
+                        '�'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            println!("{safe}");
         }
         Ok(())
     }
@@ -284,6 +315,20 @@ impl Cli {
     fn run(&self) -> Result<()> {
         use Command::*;
         match &self.command {
+            Recover {
+                archive,
+                destination,
+            } => {
+                let report = safety::recover(archive, destination)?;
+                return self.print(
+                    &report,
+                    format!(
+                        "Recovered {} revisions in {}.",
+                        report.revisions,
+                        destination.display()
+                    ),
+                );
+            }
             Import { source, dir } => {
                 let dest = match dir {
                     Some(dir) => dir.clone(),
@@ -299,6 +344,10 @@ impl Cli {
                     }
                 };
                 let result = bridge::import(source, &dest)?;
+                if env::var_os("FLOW_BACKUP_DIR").is_some() {
+                    let repo = flow_local::Store::open(&dest);
+                    offline::auto_backup(self, repo.as_ref().map_err(|e| anyhow!("{e:#}")));
+                }
                 return self.print(&result,format!("Imported {} Git commits into {}. Run 'flow history' there to inspect them.",result["commits"],dest.display()));
             }
             Init { repo: None, .. } => return offline::init(self),
@@ -348,8 +397,10 @@ impl Cli {
         };
 
         match &self.command {
-            Init { .. } | Open { .. } | Import { .. } => unreachable!(),
-            Export { .. } => bail!("Git export requires a local Flow repository."),
+            Init { .. } | Open { .. } | Import { .. } | Recover { .. } => unreachable!(),
+            Export { .. } | Backup { .. } | Doctor | Timeline { .. }
+            | Workspace {action:WorkspaceCommand::Recover { .. }} =>
+                bail!("This command requires a local Flow repository. For shared server backups use scripts/backup.sh."),
             Start { task, branch } => {
                 local.clean()?;
                 let name = slug(task)?;

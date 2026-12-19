@@ -256,6 +256,145 @@ impl Batch {
     }
 }
 
+// Disposable Linux read-only hint. Each 32-byte record binds a verified clean
+// file to its path, expected content ID and stat fields. No snapshot entries
+// come from this file. A final BLAKE3 checksum covers all records.
+#[cfg(target_os = "linux")]
+mod hints {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub const NAME: &str = "inspect-v1";
+    type Key = [u8; 32];
+    type Stamp = (i64, i64);
+
+    pub struct Cache {
+        dev: u64,
+        cutoff: Stamp,
+        prior: HashSet<Key>,
+        next: Vec<u8>,
+        changed: bool,
+    }
+
+    fn load(path: &Path, len: u64, limit: usize) -> Option<HashSet<Key>> {
+        if len < 32 || !len.is_multiple_of(32) || len > limit as u64 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        File::open(path)
+            .ok()?
+            .take(len + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() != len as usize {
+            return None;
+        }
+        let (keys, digest) = bytes.split_at(bytes.len() - 32);
+        if blake3::hash(keys).as_bytes() != digest {
+            return None;
+        }
+        Some(keys.as_chunks::<32>().0.iter().copied().collect())
+    }
+
+    impl Cache {
+        pub fn open(root: &Path, count: usize) -> Option<Self> {
+            // Keep memory and input size bounded, and skip tiny snapshots.
+            if !(32..=524288).contains(&count) {
+                return None;
+            }
+            let dir = root.join(".flow");
+            let head = fs::symlink_metadata(dir.join("HEAD")).ok()?;
+            let path = dir.join(NAME);
+            if !head.is_file() {
+                return None;
+            }
+            let prior = match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => load(&path, m.len(), 32 * (count + 1)).unwrap_or_default(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+                _ => return None,
+            };
+            // HEAD was atomically replaced on the same filesystem after a
+            // save. Its ctime is a known observed clock tick. Never trust the
+            // same tick or newer files. For files restored after HEAD, allow
+            // a conservative two-second margin before their first cache fill.
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+            let now = (now.as_secs() as i64, now.subsec_nanos() as i64);
+            let stamp = (head.ctime(), head.ctime_nsec());
+            if stamp > now {
+                return None;
+            }
+            Some(Self {
+                dev: head.dev(),
+                cutoff: stamp.max((now.0 - 2, now.1)),
+                prior,
+                next: Vec::with_capacity(32 * count),
+                changed: false,
+            })
+        }
+
+        pub fn probe<'a>(
+            &self,
+            path: &str,
+            meta: &fs::Metadata,
+            mode: u32,
+            tracked: &'a Tree,
+        ) -> Option<(&'a Entry, Key)> {
+            if !meta.is_file()
+                || meta.dev() != self.dev
+                || (meta.ctime(), meta.ctime_nsec()) >= self.cutoff
+                || (meta.mtime(), meta.mtime_nsec()) >= self.cutoff
+            {
+                return None;
+            }
+            let expected = tracked.get(path)?;
+            if expected.mode != mode {
+                return None;
+            }
+            let mut hash = blake3::Hasher::new();
+            for n in [
+                meta.dev(),
+                meta.ino(),
+                meta.size(),
+                u64::from(meta.mode()),
+                meta.mtime() as u64,
+                meta.mtime_nsec() as u64,
+                meta.ctime() as u64,
+                meta.ctime_nsec() as u64,
+            ] {
+                hash.update(&n.to_le_bytes());
+            }
+            hash.update(expected.hash.as_bytes())
+                .update(path.as_bytes());
+            Some((expected, *hash.finalize().as_bytes()))
+        }
+
+        pub fn hit(&mut self, key: &Key) -> bool {
+            if !self.prior.contains(key) {
+                return false;
+            }
+            self.next.extend_from_slice(key);
+            true
+        }
+
+        pub fn remember(&mut self, key: &Key) {
+            self.next.extend_from_slice(key);
+            self.changed = true;
+        }
+
+        pub fn finish(self, root: &Path) -> Result<()> {
+            if self.changed {
+                let dir = root.join(".flow");
+                let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+                tmp.write_all(&self.next)?;
+                tmp.write_all(blake3::hash(&self.next).as_bytes())?;
+                tmp.persist(dir.join(NAME))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 struct Scan<'a> {
     store: &'a Store,
     tracked: &'a Tree,
@@ -265,6 +404,8 @@ struct Scan<'a> {
     pending: Batch,
     files: Tree,
     links: Links,
+    #[cfg(target_os = "linux")]
+    cache: Option<hints::Cache>,
 }
 
 impl Scan<'_> {
@@ -294,7 +435,24 @@ impl Scan<'_> {
                 self.visit(&file, &format!("{path}/"), ignored)?;
                 continue;
             }
+            // A tracked descendant warrants walking an ignored directory,
+            // but never opts a new file replacing that directory into a save.
+            if ignored && !self.tracked.contains_key(&path) {
+                continue;
+            }
             let mode = mode(&metadata, &path)?;
+            #[cfg(target_os = "linux")]
+            let mut candidate = None;
+            #[cfg(target_os = "linux")]
+            if let Some(cache) = &mut self.cache {
+                if let Some((expected, key)) = cache.probe(&path, &metadata, mode, self.tracked) {
+                    if cache.hit(&key) {
+                        self.files.insert(path, expected.clone());
+                        continue;
+                    }
+                    candidate = Some((cache, expected, key));
+                }
+            }
             let hash = if self.known.is_some() || mode == SYMLINK || metadata.len() <= 65536 {
                 let bytes = content(&file, &path, mode, metadata.len())?;
                 if mode == SYMLINK {
@@ -317,18 +475,51 @@ impl Scan<'_> {
                 );
                 hasher.finalize().to_hex().to_string()
             };
+            #[cfg(target_os = "linux")]
+            if let Some((cache, expected, key)) = candidate {
+                if expected.hash == hash {
+                    cache.remember(&key);
+                }
+            }
             self.files.insert(path, Entry { mode, hash });
         }
         Ok(())
     }
 }
 
+enum Purpose {
+    Save,
+    Verify,
+    Inspect,
+}
+
+/// Read every byte for saves and preflight checks, even with warm hints.
 pub fn scan(store: &Store, tracked: &Tree, save: bool) -> Result<Tree> {
+    collect(
+        store,
+        tracked,
+        if save { Purpose::Save } else { Purpose::Verify },
+    )
+}
+
+/// Only for status and diff. Hints are optional and never authorize writes.
+pub fn inspect(store: &Store, tracked: &Tree) -> Result<Tree> {
+    collect(store, tracked, Purpose::Inspect)
+}
+
+fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
     let mut scan = Scan {
         store,
         tracked,
         rules: ignore_rules(&store.root)?,
-        known: save.then(|| tracked.values().map(|e| e.hash.clone()).collect()),
+        known: matches!(purpose, Purpose::Save)
+            .then(|| tracked.values().map(|e| e.hash.clone()).collect()),
+        #[cfg(target_os = "linux")]
+        cache: if matches!(purpose, Purpose::Inspect) {
+            hints::Cache::open(&store.root, tracked.len())
+        } else {
+            None
+        },
         pending: Batch::default(),
         files: Tree::new(),
         links: Links::new(),
@@ -336,6 +527,10 @@ pub fn scan(store: &Store, tracked: &Tree, save: bool) -> Result<Tree> {
     scan.visit(&store.root, "", false)?;
     check_links(Some(&store.root), &scan.files, &scan.links)?;
     scan.pending.flush(store)?;
+    #[cfg(target_os = "linux")]
+    if let Some(cache) = scan.cache {
+        let _ = cache.finish(&store.root);
+    }
     Ok(scan.files)
 }
 
@@ -551,6 +746,80 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn warm_inspection() -> (TempDir, Store, Tree, std::path::PathBuf) {
+        let (dir, mut store) = project();
+        for i in 0..32 {
+            fs::write(store.root.join(format!("f{i}")), b"before").unwrap();
+        }
+        let files = scan(&store, &Tree::new(), true).unwrap();
+        let cache = store.root.join(".flow").join(hints::NAME);
+        assert!(!cache.exists());
+        // Move HEAD onto a later filesystem clock tick.
+        thread::sleep(std::time::Duration::from_millis(16));
+        store.persist("record files").unwrap();
+        assert_eq!(inspect(&store, &files).unwrap(), files);
+        assert_eq!(fs::metadata(&cache).unwrap().len(), 33 * 32);
+        (dir, store, files, cache)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inspection_detects_same_size_edits_and_replacements_with_reset_mtime() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, store, tracked, cache) = warm_inspection();
+        let inode = fs::metadata(&cache).unwrap().ino();
+        assert_eq!(inspect(&store, &tracked).unwrap(), tracked);
+        assert_eq!(fs::metadata(&cache).unwrap().ino(), inode);
+
+        for name in ["f0", "f1"] {
+            let path = store.root.join(name);
+            let before = fs::metadata(&path).unwrap();
+            if name == "f0" {
+                fs::write(&path, b"edited").unwrap();
+            } else {
+                let mut other = tempfile::NamedTempFile::new_in(&store.root).unwrap();
+                other.write_all(b"edited").unwrap();
+                other.persist(&path).unwrap();
+            }
+            let file = File::open(&path).unwrap();
+            file.set_modified(before.modified().unwrap()).unwrap();
+            let after = file.metadata().unwrap();
+            assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            assert_eq!(before.ino() == after.ino(), name == "f0");
+        }
+        let files = inspect(&store, &tracked).unwrap();
+        assert_eq!(files, scan(&store, &tracked, false).unwrap());
+        assert_ne!(files["f0"], tracked["f0"]);
+        assert_ne!(files["f1"], tracked["f1"]);
+        assert_eq!(scan(&store, &tracked, true).unwrap(), files);
+        assert!(checkout(&store, &tracked, &Tree::new()).is_err());
+        assert_eq!(read(&store.root, "f0").unwrap(), b"edited");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inspection_discards_corruption_and_never_writes_through_cache_links() {
+        let (_dir, store, tracked, cache) = warm_inspection();
+        let original = fs::read(&cache).unwrap();
+        let mut broken = original.clone();
+        broken[0] ^= 1;
+        for invalid in [&broken[..], &original[..9]] {
+            fs::write(&cache, invalid).unwrap();
+            assert_eq!(inspect(&store, &tracked).unwrap(), tracked);
+            let repaired = fs::read(&cache).unwrap();
+            assert_eq!(repaired.len(), original.len());
+            let (keys, check) = repaired.split_at(repaired.len() - 32);
+            assert_eq!(blake3::hash(keys).as_bytes(), check);
+        }
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::remove_file(&cache).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &cache).unwrap();
+        assert_eq!(inspect(&store, &tracked).unwrap(), tracked);
+        assert!(cache.is_symlink());
+        assert_eq!(outside.as_file().metadata().unwrap().len(), 0);
+    }
+
     #[test]
     fn batch_save_persists_distinct_small_files_and_serial_large_file() {
         let (_dir, store) = project();
@@ -608,6 +877,13 @@ mod tests {
         assert!(!scan(&store, &status, false)
             .unwrap()
             .contains_key("builder/readme"));
+        fs::remove_dir(store.root.join("builder")).unwrap();
+        fs::write(store.root.join("builder"), b"ignored").unwrap();
+        let saved = scan(&store, &status, true).unwrap();
+        assert!(!saved.contains_key("builder"));
+        assert!(!saved.contains_key("builder/readme"));
+        let ignored_id = blake3::hash(b"ignored").to_hex();
+        assert!(store.blob(&ignored_id).is_err());
     }
 
     #[test]
