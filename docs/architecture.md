@@ -1,6 +1,12 @@
-# Flow V1 architecture
+# Flow architecture
 
-Flow runs on one server with a private PostgreSQL database and a durable object directory. Clients need network access to the server to save, inspect remote state, and integrate work. Neither the server nor the clients invoke Git, a model, or code from a repository.
+## Local mode
+
+The CLI embeds [flow-local](../crates/flow-local/src). It records immutable snapshots and an operation journal in `.flow/`. See [local storage](local.md#persistence-and-limitations), [Git exchange](git.md) and [recovery](recovery.md). Optional Git exchange invokes Git. Normal saves, inspection, merges and backups need no external program.
+
+## Server mode
+
+Flow runs on one server with a private PostgreSQL database and a durable object directory. Clients need network access to the server to save, inspect remote state, and integrate work. Server operations never invoke Git, a model or project scripts.
 
 ```text
 local working files ─ flow-cli ─ flow-client ─┐

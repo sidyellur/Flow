@@ -1,8 +1,25 @@
-# Flow V1 release candidate for Linux x86-64
+# Flow 0.2.0 for Linux x86-64
 
 Run this build on Linux x86-64 with glibc 2.34 or newer and libgcc. Keep your existing version history and backups during evaluation. You do not need Rust or Git to use the included binaries.
 
-## Start a private server
+## Start offline
+
+From the extracted directory, put the CLI on your path for this terminal. Check first for a conflicting program called `flow`.
+
+```sh
+export PATH="$PWD/bin:$PATH"
+flow --version
+cd "$(mktemp -d)"
+flow init
+printf 'Hello, Flow!\n' > hello.txt
+flow save "First draft"
+flow submit
+flow doctor
+```
+
+To keep using this binary in future shells, add its absolute `bin` directory to your path. Read [local projects](docs/local.md), [Git exchange](docs/git.md), and [local recovery](docs/recovery.md). Only import and export require Git. Preserve your original repositories during evaluation.
+
+## Optional shared server
 
 Install Docker with Compose v2 and OpenSSL. From the extracted directory, run the following in one terminal. Compose packages the included server binary, downloads Debian and PostgreSQL images if needed, and starts the HTTP service on loopback. The credentials file is generated once per deployment.
 

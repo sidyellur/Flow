@@ -1,6 +1,8 @@
-# History, objects, and recovery
+# Server history, objects, and recovery
 
-A Flow repository needs **both PostgreSQL and the object directory**. The database records names, permissions, history, and the hashes of saved files. The files themselves live under `FLOW_DATA`. A workstation's sparse copy contains only selected paths and cannot serve as a repository backup.
+This page describes the shared server. The standalone CLI has its own [local store](local.md#persistence-and-limitations).
+
+A shared Flow repository needs **both PostgreSQL and the object directory**. The database records names, permissions, history, and the hashes of saved files. The files themselves live under `FLOW_DATA`. A workstation's sparse copy contains only selected paths and cannot serve as a repository backup.
 
 ## From file bytes to a revision
 

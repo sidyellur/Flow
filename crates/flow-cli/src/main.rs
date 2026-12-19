@@ -1,6 +1,12 @@
 //! Human and machine interfaces share the same authenticated client and state.
+mod bridge;
 mod local;
+mod offline;
+mod reconcile;
+mod safety;
+mod shared;
 mod tree;
+mod working;
 
 use std::{
     env, fs,
@@ -9,7 +15,7 @@ use std::{
     process::ExitCode,
 };
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use flow_client::{ApiError, Repository};
 use flow_core::*;
@@ -22,7 +28,7 @@ use uuid::Uuid;
     name = "flow",
     version,
     about = "Version control for people and agents",
-    after_help = "Set FLOW_TOKEN and optionally FLOW_URL (default http://127.0.0.1:3000)."
+    after_help = "Run 'flow init' to work offline here. Server mode uses FLOW_TOKEN and optionally FLOW_URL."
 )]
 struct Cli {
     /// Emit JSON to stdout on success, or to stderr on failure.
@@ -35,8 +41,46 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a repository and open it in a new or empty directory.
-    Init { repo: String, dir: Option<PathBuf> },
+    /// Initialize this directory offline. With REPO, create a server project.
+    Init {
+        repo: Option<String>,
+        dir: Option<PathBuf>,
+    },
+    /// Import Git branch history from a local path or public HTTPS URL.
+    Import {
+        source: String,
+        dir: Option<PathBuf>,
+    },
+    /// Write saved local history to a new, independent Git repository.
+    Export {
+        #[arg(long, value_name = "DEST")]
+        git: PathBuf,
+    },
+    /// Check local history, object integrity and workspace references.
+    Doctor,
+    /// Save a verified archive of local history outside the working copy.
+    Backup { destination: PathBuf },
+    /// Reopen a trusted local backup in a new directory.
+    Recover {
+        archive: PathBuf,
+        destination: PathBuf,
+    },
+    /// List recent local operations, including workspace removals.
+    Timeline {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Link this local workspace to a named server repository.
+    Connect {
+        repo: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// Create the remote repository first (requires server administrator).
+        #[arg(long)]
+        create: bool,
+    },
+    /// Remove the local server link. Leaves both repositories intact.
+    Disconnect,
     /// Open an existing project. The directory defaults to ./REPO.
     Open {
         repo: String,
@@ -59,6 +103,9 @@ enum Command {
     Save { message: String },
     /// Integrate saved work into its target, subject to checks and review.
     Submit {
+        /// Publish this saved snapshot to the connected server.
+        #[arg(long, conflicts_with_all=["key","target","expected_target"])]
+        server: bool,
         #[arg(long)]
         target: Option<String>,
         /// Use a caller-supplied retry key for this submission.
@@ -83,7 +130,11 @@ enum Command {
         path: Option<String>,
     },
     /// Merge the latest target into this workspace.
-    Sync,
+    Sync {
+        /// Pull the connected server branch into this local workspace.
+        #[arg(long)]
+        server: bool,
+    },
     /// Display conflicts from the last failed integration or sync.
     Conflicts {
         /// Inspect one competing file. Omit to list all conflicts.
@@ -101,7 +152,7 @@ enum Command {
     Switch { name: String },
     /// List workspaces.
     Workspaces,
-    /// Create, list, or remove remote workspaces.
+    /// Create, list, or remove workspaces.
     Workspace {
         #[command(subcommand)]
         action: WorkspaceCommand,
@@ -118,6 +169,10 @@ enum Command {
 
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// Recover a removed local workspace without changing files.
+    Recover {
+        name: String,
+    },
     Create {
         name: String,
         #[arg(long)]
@@ -219,7 +274,19 @@ impl Cli {
             writeln!(sink)?;
             sink.flush()?;
         } else {
-            println!("{human}");
+            // Treat commit messages and author names from imported projects as data.
+            let safe: String = human
+                .to_string()
+                .chars()
+                .map(|c| {
+                    if c.is_control() && !matches!(c, '\n' | '\t') {
+                        '�'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            println!("{safe}");
         }
         Ok(())
     }
@@ -267,7 +334,46 @@ impl Cli {
     fn run(&self) -> Result<()> {
         use Command::*;
         match &self.command {
-            Init { repo, dir } => {
+            Recover {
+                archive,
+                destination,
+            } => {
+                let report = safety::recover(archive, destination)?;
+                return self.print(
+                    &report,
+                    format!(
+                        "Recovered {} revisions in {}.",
+                        report.revisions,
+                        destination.display()
+                    ),
+                );
+            }
+            Import { source, dir } => {
+                let dest = match dir {
+                    Some(dir) => dir.clone(),
+                    None => {
+                        let name = std::path::Path::new(source)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("project");
+                        PathBuf::from(format!(
+                            "{}-flow",
+                            name.strip_suffix(".git").unwrap_or(name)
+                        ))
+                    }
+                };
+                let result = bridge::import(source, &dest)?;
+                if env::var_os("FLOW_BACKUP_DIR").is_some() {
+                    let repo = flow_local::Store::open(&dest);
+                    offline::auto_backup(self, repo.as_ref().map_err(|e| anyhow!("{e:#}")));
+                }
+                return self.print(&result,format!("Imported {} Git commits into {}. Run 'flow history' there to inspect them.",result["commits"],dest.display()));
+            }
+            Init { repo: None, .. } => return offline::init(self),
+            Init {
+                repo: Some(repo),
+                dir,
+            } => {
                 return self.opened(
                     &dir.clone().unwrap_or_else(|| repo.into()),
                     repo,
@@ -293,6 +399,9 @@ impl Cli {
             _ => {}
         }
 
+        if let Some(root) = offline::find()? {
+            return offline::run(self, flow_local::Store::open(&root)?);
+        }
         let mut local = Local::find()?;
         let api = connect(&local.state.repo)?;
         let ws = local.state.workspace.clone();
@@ -307,7 +416,12 @@ impl Cli {
         };
 
         match &self.command {
-            Init { .. } | Open { .. } => unreachable!(),
+            Init { .. } | Open { .. } | Import { .. } | Recover { .. } => unreachable!(),
+            Sync {server:true} | Submit {server:true,..} => bail!("Already using a server checkout. Omit --server."),
+            Connect {..} | Disconnect => bail!("Connections are managed from local repositories. This checkout already uses a server."),
+            Export { .. } | Backup { .. } | Doctor | Timeline { .. }
+            | Workspace {action:WorkspaceCommand::Recover { .. }} =>
+                bail!("This command requires a local Flow repository. For shared server backups use scripts/backup.sh."),
             Start { task, branch } => {
                 local.clean()?;
                 let name = slug(task)?;
@@ -347,6 +461,7 @@ impl Cli {
                 )
             }
             Submit {
+                server: _,
                 target,
                 key,
                 expected_target,
@@ -446,7 +561,7 @@ impl Cli {
                 );
                 self.print(details, human)
             }
-            Sync | Merge { .. } => {
+            Sync {..} | Merge { .. } => {
                 local.clean()?;
                 let source = match &self.command {
                     Merge { source } if Uuid::parse_str(source).is_ok() => source.clone(),

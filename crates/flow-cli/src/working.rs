@@ -1,0 +1,1007 @@
+//! Materialization for the local object store. The caller holds the checkout
+//! lock. Work only on regular files and link text, never through a symlink.
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+    str,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use flow_core::{validate_path, MAX_BLOB_BYTES, MAX_PATH_BYTES};
+use flow_local::{validate_tree, Entry, Store, Tree, EXECUTABLE, REGULAR, SYMLINK};
+use tempfile::TempDir;
+
+type Links = BTreeMap<String, String>;
+
+fn valid(path: &str) -> Result<()> {
+    validate_path(path)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("invalid working path {path:?}"))
+}
+
+/// Validate the stored text even for a dangling link, without opening its target.
+pub fn validate_link(path: &str, bytes: &[u8]) -> Result<()> {
+    valid(path)?;
+    ensure!(path != ".flowignore", ".flowignore must be a regular file");
+    let target = str::from_utf8(bytes).context("non-UTF-8 link target")?;
+    ensure!(
+        !target.is_empty() && !target.starts_with('/') && target.len() <= MAX_PATH_BYTES,
+        "unsafe symlink at {path}. Use a relative target inside the project."
+    );
+    let mut depth = path.matches('/').count();
+    for part in target.split('/') {
+        match part {
+            "" | "." => (),
+            ".." => {
+                depth = depth
+                    .checked_sub(1)
+                    .with_context(|| format!("symlink {path} escapes the checkout"))?
+            }
+            _ => {
+                valid(part)?;
+                depth += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check the *resulting* link graph. Two independently relative links can
+/// together escape (e.g. d/l -> .. and x -> d/l/../outside). Reject any
+/// dependency on a hidden local symlink that is absent from the new tree.
+fn check_links(root: Option<&Path>, old: &Tree, links: &Links) -> Result<()> {
+    for (path, target) in links {
+        let mut stack: Vec<_> = path.split('/').collect();
+        stack.pop();
+        let mut steps: VecDeque<_> = target.split('/').collect();
+        let mut expansions = 0;
+        let mut virtual_dir =
+            path.match_indices('/')
+                .enumerate()
+                .find_map(|(index, (offset, _))| {
+                    old.contains_key(&path[..offset]).then_some(index + 1)
+                });
+        while let Some(part) = steps.pop_front() {
+            match part {
+                "" | "." => (),
+                ".." => {
+                    ensure!(stack.pop().is_some(), "symlink {path} escapes the checkout");
+                    if virtual_dir.is_some_and(|d| stack.len() < d) {
+                        virtual_dir = None;
+                    }
+                }
+                name => {
+                    stack.push(name);
+                    let prefix = stack.join("/");
+                    if let Some(next) = links.get(&prefix) {
+                        expansions += 1;
+                        ensure!(expansions < 40, "symlink cycle or too many hops at {path}");
+                        stack.pop();
+                        for component in next.split('/').rev() {
+                            steps.push_front(component);
+                        }
+                    } else if old.contains_key(&prefix) {
+                        // A tracked file/link being replaced by a directory.
+                        // Never inspect paths through the previous node.
+                        virtual_dir.get_or_insert(stack.len());
+                    } else if virtual_dir.is_none() {
+                        ensure!(
+                            !root.is_some_and(|r| r.join(&prefix).is_symlink()),
+                            "symlink {path} would traverse local symlink {prefix}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a prospective snapshot independently of the current working copy.
+/// In particular a merge of two safe trees can introduce an unsafe link chain.
+pub fn check_snapshot(store: &Store, tree: &Tree) -> Result<()> {
+    validate_tree(tree)?;
+    let mut links = Links::new();
+    for (path, entry) in tree {
+        if entry.mode == SYMLINK {
+            let bytes = store.blob(&entry.hash)?;
+            validate_link(path, &bytes)?;
+            links.insert(path.clone(), String::from_utf8(bytes)?);
+        }
+    }
+    check_links(None, &Tree::new(), &links)
+}
+
+#[cfg(unix)]
+fn executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &fs::Metadata) -> bool {
+    false
+}
+
+fn mode(metadata: &fs::Metadata, path: &str) -> Result<u32> {
+    if metadata.is_symlink() {
+        return Ok(SYMLINK);
+    }
+    ensure!(metadata.is_file(), "unsupported file type at {path}");
+    Ok(if executable(metadata) {
+        EXECUTABLE
+    } else {
+        REGULAR
+    })
+}
+
+fn limited_file(file: &Path, size: u64) -> Result<impl Read> {
+    ensure!(
+        size <= MAX_BLOB_BYTES as u64,
+        "{} exceeds 128 MiB. Move it or ignore it if untracked.",
+        file.display()
+    );
+    Ok(File::open(file)?.take(MAX_BLOB_BYTES as u64 + 1))
+}
+
+fn content(file: &Path, path: &str, kind: u32, size: u64) -> Result<Vec<u8>> {
+    if kind == SYMLINK {
+        let target = fs::read_link(file)?;
+        let bytes = target.to_str().context("non-UTF-8 link target")?.as_bytes();
+        validate_link(path, bytes)?;
+        return Ok(bytes.to_vec());
+    }
+    let mut source = limited_file(file, size)?;
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    source.read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_BLOB_BYTES, "{path} exceeds 128 MiB");
+    Ok(bytes)
+}
+
+/// Read for a diff. A previous directory could have become a symlink since
+/// the caller scanned the checkout, so validate every parent again.
+pub fn read(root: &Path, path: &str) -> Result<Vec<u8>> {
+    valid(path)?;
+    let mut file = root.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        file.push(part);
+        if parts.peek().is_some() {
+            ensure!(
+                fs::symlink_metadata(&file)?.is_dir(),
+                "unsafe parent of {path}"
+            );
+        }
+    }
+    let metadata = fs::symlink_metadata(&file)?;
+    content(&file, path, mode(&metadata, path)?, metadata.len())
+}
+
+fn ignore_rules(root: &Path) -> Result<HashSet<String>> {
+    let file = root.join(".flowignore");
+    ensure!(!file.is_symlink(), ".flowignore must be a regular file");
+    let mut rules = HashSet::new();
+    if !file.try_exists()? {
+        return Ok(rules);
+    }
+    let bytes = read(root, ".flowignore")?;
+    for line in str::from_utf8(&bytes)?.lines().map(str::trim) {
+        let rule = line.strip_suffix('/').unwrap_or(line);
+        if rule.is_empty() || rule.starts_with('#') || rule == ".git" {
+            continue;
+        }
+        valid(rule).context("use literal project-relative paths in .flowignore")?;
+        rules.insert(rule.to_string());
+    }
+    Ok(rules)
+}
+
+fn tracked_below(path: &str, tracked: &Tree) -> bool {
+    let prefix = format!("{path}/");
+    tracked
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(key, _)| key.starts_with(&prefix))
+}
+
+// Bound pending memory and defer only *new* objects. Most incremental
+// saves do not pay for worker startup. A single large blob stays serial.
+const BATCH_BYTES: usize = 8 * 1024 * 1024;
+#[derive(Default)]
+struct Batch {
+    blobs: Vec<(String, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl Batch {
+    fn push(&mut self, store: &Store, id: &str, bytes: Vec<u8>) -> Result<()> {
+        if self.bytes + bytes.len() > BATCH_BYTES || self.blobs.len() >= 512 {
+            self.flush(store)?;
+        }
+        if bytes.len() > BATCH_BYTES {
+            ensure!(store.put_blob(&bytes)? == id, "blob hash mismatch");
+        } else {
+            self.bytes += bytes.len();
+            self.blobs.push((id.into(), bytes));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, store: &Store) -> Result<()> {
+        let next = AtomicUsize::new(0);
+        let write = || -> Result<()> {
+            while let Some((id, bytes)) = self.blobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                ensure!(store.put_blob(bytes)? == *id, "blob hash mismatch");
+            }
+            Ok(())
+        };
+        if self.blobs.len() < 16 {
+            write()?;
+        } else {
+            thread::scope(|scope| -> Result<()> {
+                let workers: Vec<_> = (0..8).map(|_| scope.spawn(write)).collect();
+                for worker in workers {
+                    worker.join().map_err(|_| anyhow!("blob writer failed"))??;
+                }
+                Ok(())
+            })?;
+        }
+        self.bytes = 0;
+        self.blobs.clear();
+        Ok(())
+    }
+}
+
+// Disposable Linux read-only hint. Each 32-byte record binds a verified clean
+// file to its path, expected content ID and stat fields. No snapshot entries
+// come from this file. A final BLAKE3 checksum covers all records.
+#[cfg(target_os = "linux")]
+mod hints {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub const NAME: &str = "inspect-v1";
+    type Key = [u8; 32];
+    type Stamp = (i64, i64);
+
+    pub struct Cache {
+        dev: u64,
+        cutoff: Stamp,
+        prior: HashSet<Key>,
+        next: Vec<u8>,
+        changed: bool,
+    }
+
+    fn load(path: &Path, len: u64, limit: usize) -> Option<HashSet<Key>> {
+        if len < 32 || !len.is_multiple_of(32) || len > limit as u64 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        File::open(path)
+            .ok()?
+            .take(len + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() != len as usize {
+            return None;
+        }
+        let (keys, digest) = bytes.split_at(bytes.len() - 32);
+        if blake3::hash(keys).as_bytes() != digest {
+            return None;
+        }
+        Some(keys.as_chunks::<32>().0.iter().copied().collect())
+    }
+
+    impl Cache {
+        pub fn open(root: &Path, count: usize) -> Option<Self> {
+            // Keep memory and input size bounded, and skip tiny snapshots.
+            if !(32..=524288).contains(&count) {
+                return None;
+            }
+            let dir = root.join(".flow");
+            let head = fs::symlink_metadata(dir.join("HEAD")).ok()?;
+            let path = dir.join(NAME);
+            if !head.is_file() {
+                return None;
+            }
+            let prior = match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => load(&path, m.len(), 32 * (count + 1)).unwrap_or_default(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+                _ => return None,
+            };
+            // HEAD was atomically replaced on the same filesystem after a
+            // save. Its ctime is a known observed clock tick. Never trust the
+            // same tick or newer files. For files restored after HEAD, allow
+            // a conservative two-second margin before their first cache fill.
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+            let now = (now.as_secs() as i64, now.subsec_nanos() as i64);
+            let stamp = (head.ctime(), head.ctime_nsec());
+            if stamp > now {
+                return None;
+            }
+            Some(Self {
+                dev: head.dev(),
+                cutoff: stamp.max((now.0 - 2, now.1)),
+                prior,
+                next: Vec::with_capacity(32 * count),
+                changed: false,
+            })
+        }
+
+        pub fn probe<'a>(
+            &self,
+            path: &str,
+            meta: &fs::Metadata,
+            mode: u32,
+            tracked: &'a Tree,
+        ) -> Option<(&'a Entry, Key)> {
+            if !meta.is_file()
+                || meta.dev() != self.dev
+                || (meta.ctime(), meta.ctime_nsec()) >= self.cutoff
+                || (meta.mtime(), meta.mtime_nsec()) >= self.cutoff
+            {
+                return None;
+            }
+            let expected = tracked.get(path)?;
+            if expected.mode != mode {
+                return None;
+            }
+            let mut hash = blake3::Hasher::new();
+            for n in [
+                meta.dev(),
+                meta.ino(),
+                meta.size(),
+                u64::from(meta.mode()),
+                meta.mtime() as u64,
+                meta.mtime_nsec() as u64,
+                meta.ctime() as u64,
+                meta.ctime_nsec() as u64,
+            ] {
+                hash.update(&n.to_le_bytes());
+            }
+            hash.update(expected.hash.as_bytes())
+                .update(path.as_bytes());
+            Some((expected, *hash.finalize().as_bytes()))
+        }
+
+        pub fn hit(&mut self, key: &Key) -> bool {
+            if !self.prior.contains(key) {
+                return false;
+            }
+            self.next.extend_from_slice(key);
+            true
+        }
+
+        pub fn remember(&mut self, key: &Key) {
+            self.next.extend_from_slice(key);
+            self.changed = true;
+        }
+
+        pub fn finish(self, root: &Path) -> Result<()> {
+            if self.changed {
+                let dir = root.join(".flow");
+                let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+                tmp.write_all(&self.next)?;
+                tmp.write_all(blake3::hash(&self.next).as_bytes())?;
+                tmp.persist(dir.join(NAME))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+struct Scan<'a> {
+    store: &'a Store,
+    tracked: &'a Tree,
+    rules: HashSet<String>,
+    // None means a read-only scan. A repeated digest needs only one write.
+    known: Option<HashSet<String>>,
+    pending: Batch,
+    files: Tree,
+    links: Links,
+    #[cfg(target_os = "linux")]
+    cache: Option<hints::Cache>,
+}
+
+impl Scan<'_> {
+    fn visit(&mut self, dir: &Path, prefix: &str, ignored_parent: bool) -> Result<()> {
+        for item in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let item = item?;
+            let name = item
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow!("non-UTF-8 filename"))?;
+            if (prefix.is_empty() && name == ".flow") || name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let path = format!("{prefix}{name}");
+            let ignored = path != ".flowignore"
+                && (ignored_parent
+                    || name == ".env"
+                    || (name.starts_with(".env.") && name != ".env.example")
+                    || self.rules.contains(&path));
+            if ignored && !self.tracked.contains_key(&path) && !tracked_below(&path, self.tracked) {
+                continue;
+            }
+            valid(&path)?;
+            let file = item.path();
+            let metadata = item.metadata()?;
+            if metadata.is_dir() {
+                self.visit(&file, &format!("{path}/"), ignored)?;
+                continue;
+            }
+            // A tracked descendant warrants walking an ignored directory,
+            // but never opts a new file replacing that directory into a save.
+            if ignored && !self.tracked.contains_key(&path) {
+                continue;
+            }
+            let mode = mode(&metadata, &path)?;
+            #[cfg(target_os = "linux")]
+            let mut candidate = None;
+            #[cfg(target_os = "linux")]
+            if let Some(cache) = &mut self.cache {
+                if let Some((expected, key)) = cache.probe(&path, &metadata, mode, self.tracked) {
+                    if cache.hit(&key) {
+                        self.files.insert(path, expected.clone());
+                        continue;
+                    }
+                    candidate = Some((cache, expected, key));
+                }
+            }
+            let hash = if self.known.is_some() || mode == SYMLINK || metadata.len() <= 65536 {
+                let bytes = content(&file, &path, mode, metadata.len())?;
+                if mode == SYMLINK {
+                    self.links
+                        .insert(path.clone(), String::from_utf8(bytes.clone())?);
+                }
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                if let Some(known) = &mut self.known {
+                    if known.insert(hash.clone()) {
+                        self.pending.push(self.store, &hash, bytes)?;
+                    }
+                }
+                hash
+            } else {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_reader(limited_file(&file, metadata.len())?)?;
+                ensure!(
+                    hasher.count() <= MAX_BLOB_BYTES as u64,
+                    "{path} exceeds 128 MiB"
+                );
+                hasher.finalize().to_hex().to_string()
+            };
+            #[cfg(target_os = "linux")]
+            if let Some((cache, expected, key)) = candidate {
+                if expected.hash == hash {
+                    cache.remember(&key);
+                }
+            }
+            self.files.insert(path, Entry { mode, hash });
+        }
+        Ok(())
+    }
+}
+
+enum Purpose {
+    Save,
+    Verify,
+    Inspect,
+}
+
+/// Read every byte for saves and preflight checks, even with warm hints.
+pub fn scan(store: &Store, tracked: &Tree, save: bool) -> Result<Tree> {
+    collect(
+        store,
+        tracked,
+        if save { Purpose::Save } else { Purpose::Verify },
+    )
+}
+
+/// Only for status and diff. Hints are optional and never authorize writes.
+pub fn inspect(store: &Store, tracked: &Tree) -> Result<Tree> {
+    collect(store, tracked, Purpose::Inspect)
+}
+
+fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
+    let mut scan = Scan {
+        store,
+        tracked,
+        rules: ignore_rules(&store.root)?,
+        known: matches!(purpose, Purpose::Save)
+            .then(|| tracked.values().map(|e| e.hash.clone()).collect()),
+        #[cfg(target_os = "linux")]
+        cache: if matches!(purpose, Purpose::Inspect) {
+            hints::Cache::open(&store.root, tracked.len())
+        } else {
+            None
+        },
+        pending: Batch::default(),
+        files: Tree::new(),
+        links: Links::new(),
+    };
+    scan.visit(&store.root, "", false)?;
+    check_links(Some(&store.root), &scan.files, &scan.links)?;
+    scan.pending.flush(store)?;
+    #[cfg(target_os = "linux")]
+    if let Some(cache) = scan.cache {
+        let _ = cache.finish(&store.root);
+    }
+    Ok(scan.files)
+}
+
+fn clean(store: &Store, old: &Tree) -> Result<()> {
+    let actual = scan(store, old, false)?;
+    if old == &actual {
+        return Ok(());
+    }
+    if let Some(path) = actual
+        .keys()
+        .chain(old.keys())
+        .find(|p| actual.get(*p) != old.get(*p))
+    {
+        bail!("unsaved local edits at {path}. Save or move them before switching or restoring.");
+    }
+    Ok(())
+}
+
+/// A directory may become a file only if removing its tracked descendants
+/// leaves no local files, links or untracked subdirectories behind.
+fn replaceable(root: &Path, path: &str, old: &Tree) -> Result<()> {
+    ensure!(
+        tracked_below(path, old),
+        "move local directory {path} before checkout"
+    );
+    for child in fs::read_dir(root.join(path))? {
+        let child = child?;
+        let name = child
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow!("non-UTF-8 filename"))?;
+        let child_path = format!("{path}/{name}");
+        if child.file_type()?.is_dir() {
+            replaceable(root, &child_path, old)?;
+        } else {
+            ensure!(
+                old.contains_key(&child_path),
+                "move ignored file {child_path} before checkout"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn destination(root: &Path, path: &str, old: &Tree) -> Result<()> {
+    // Walk from the root to avoid touching an ignored symlink's destination.
+    let mut prefix = String::new();
+    for part in path.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        if old.contains_key(&prefix) {
+            // Old tracked files (including symlinks) will be moved aside.
+            break;
+        }
+        match fs::symlink_metadata(root.join(&prefix)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_dir(),
+                    "move ignored file or link {prefix} before checkout"
+                );
+                if prefix == path {
+                    replaceable(root, path, old)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_file(file: &Path, mode: u32, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(file.parent().unwrap())?;
+    #[cfg(unix)]
+    if mode == SYMLINK {
+        std::os::unix::fs::symlink(str::from_utf8(bytes)?, file)?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    ensure!(
+        mode == REGULAR,
+        "this platform requires Unix for executable files and symlinks"
+    );
+    let mut out = File::create_new(file)?;
+    out.write_all(bytes)?;
+    #[cfg(unix)]
+    if mode == EXECUTABLE {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = out.metadata()?.permissions();
+        let permissions = perms.mode();
+        perms.set_mode(permissions | ((permissions & 0o444) >> 2));
+        out.set_permissions(perms)?;
+    }
+    Ok(())
+}
+
+pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
+    validate_tree(old)?;
+    validate_tree(new)?;
+    let changed: BTreeSet<_> = old
+        .keys()
+        .chain(new.keys())
+        .filter(|p| old.get(*p) != new.get(*p))
+        .collect();
+    if changed.is_empty() {
+        return clean(store, old);
+    }
+    let root = &store.root;
+    let meta = root.join(".flow");
+    ensure!(
+        fs::symlink_metadata(&meta)?.is_dir(),
+        "invalid .flow directory"
+    );
+    let stage = TempDir::with_prefix_in("stage-", &meta)?;
+    let mut links = Links::new();
+    for (path, entry) in new {
+        if entry.mode != SYMLINK && !changed.contains(path) {
+            continue;
+        }
+        let bytes = store
+            .blob(&entry.hash)
+            .with_context(|| format!("loading {path}"))?;
+        // Store::blob verifies the digest before returning any bytes.
+        if entry.mode == SYMLINK {
+            validate_link(path, &bytes)?;
+            links.insert(path.clone(), str::from_utf8(&bytes)?.to_owned());
+        }
+        if changed.contains(path) {
+            stage_file(&stage.path().join(path), entry.mode, &bytes)
+                .with_context(|| format!("staging {path}. Use a case-sensitive filesystem."))?;
+        }
+    }
+
+    // No working files have moved yet. Re-check after reading large objects.
+    clean(store, old)?;
+    check_links(Some(root), old, &links)?;
+    for path in &changed {
+        if new.contains_key(*path) {
+            destination(root, path, old)?;
+        }
+    }
+
+    // Keep recovery data on any installation error or interrupted swap.
+    let backup = TempDir::with_prefix_in("recovery-", &meta)?.keep();
+    let install = || -> Result<()> {
+        for path in &changed {
+            if let Some(entry) = old.get(*path) {
+                let file = root.join(path);
+                let original = backup.join(path);
+                fs::create_dir_all(original.parent().unwrap())?;
+                fs::rename(&file, &original)?;
+                let metadata = fs::symlink_metadata(&original)?;
+                let kind = mode(&metadata, path)?;
+                ensure!(
+                    kind == entry.mode
+                        && blake3::hash(&content(&original, path, kind, metadata.len())?)
+                            .to_hex()
+                            .as_str()
+                            == entry.hash,
+                    "concurrent local edit at {path}"
+                );
+                for dir in file.ancestors().skip(1) {
+                    if dir == root || fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        // Hard links have create-new semantics. Never overwrite edits made
+        // after preflight, including ignored files and dangling links.
+        for path in &changed {
+            if let Some(entry) = new.get(*path) {
+                destination(root, path, &Tree::new())?;
+                let file = root.join(path);
+                fs::create_dir_all(file.parent().unwrap())?;
+                #[cfg(unix)]
+                if entry.mode == SYMLINK {
+                    std::os::unix::fs::symlink(&links[*path], file)?;
+                    continue;
+                }
+                fs::hard_link(stage.path().join(path), file)?;
+            }
+        }
+        Ok(())
+    };
+    install().with_context(|| {
+        format!(
+            "checkout incomplete. Inspect saved files in {}",
+            backup.display()
+        )
+    })?;
+    fs::remove_dir_all(backup)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn project() -> (TempDir, Store) {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        (dir, store)
+    }
+
+    fn entry(store: &Store, bytes: &[u8], mode: u32) -> Entry {
+        Entry {
+            hash: store.put_blob(bytes).unwrap(),
+            mode,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn warm_inspection() -> (TempDir, Store, Tree, std::path::PathBuf) {
+        let (dir, mut store) = project();
+        for i in 0..32 {
+            fs::write(store.root.join(format!("f{i}")), b"before").unwrap();
+        }
+        let files = scan(&store, &Tree::new(), true).unwrap();
+        let cache = store.root.join(".flow").join(hints::NAME);
+        assert!(!cache.exists());
+        // Move HEAD onto a later filesystem clock tick.
+        thread::sleep(std::time::Duration::from_millis(16));
+        store.persist("record files").unwrap();
+        assert_eq!(inspect(&store, &files).unwrap(), files);
+        assert_eq!(fs::metadata(&cache).unwrap().len(), 33 * 32);
+        (dir, store, files, cache)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inspection_detects_same_size_edits_and_replacements_with_reset_mtime() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, store, tracked, cache) = warm_inspection();
+        let inode = fs::metadata(&cache).unwrap().ino();
+        assert_eq!(inspect(&store, &tracked).unwrap(), tracked);
+        assert_eq!(fs::metadata(&cache).unwrap().ino(), inode);
+
+        for name in ["f0", "f1"] {
+            let path = store.root.join(name);
+            let before = fs::metadata(&path).unwrap();
+            if name == "f0" {
+                fs::write(&path, b"edited").unwrap();
+            } else {
+                let mut other = tempfile::NamedTempFile::new_in(&store.root).unwrap();
+                other.write_all(b"edited").unwrap();
+                other.persist(&path).unwrap();
+            }
+            let file = File::open(&path).unwrap();
+            file.set_modified(before.modified().unwrap()).unwrap();
+            let after = file.metadata().unwrap();
+            assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            assert_eq!(before.ino() == after.ino(), name == "f0");
+        }
+        let files = inspect(&store, &tracked).unwrap();
+        assert_eq!(files, scan(&store, &tracked, false).unwrap());
+        assert_ne!(files["f0"], tracked["f0"]);
+        assert_ne!(files["f1"], tracked["f1"]);
+        assert_eq!(scan(&store, &tracked, true).unwrap(), files);
+        assert!(checkout(&store, &tracked, &Tree::new()).is_err());
+        assert_eq!(read(&store.root, "f0").unwrap(), b"edited");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inspection_discards_corruption_and_never_writes_through_cache_links() {
+        let (_dir, store, tracked, cache) = warm_inspection();
+        let original = fs::read(&cache).unwrap();
+        let mut broken = original.clone();
+        broken[0] ^= 1;
+        for invalid in [&broken[..], &original[..9]] {
+            fs::write(&cache, invalid).unwrap();
+            assert_eq!(inspect(&store, &tracked).unwrap(), tracked);
+            let repaired = fs::read(&cache).unwrap();
+            assert_eq!(repaired.len(), original.len());
+            let (keys, check) = repaired.split_at(repaired.len() - 32);
+            assert_eq!(blake3::hash(keys).as_bytes(), check);
+        }
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::remove_file(&cache).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &cache).unwrap();
+        assert_eq!(inspect(&store, &tracked).unwrap(), tracked);
+        assert!(cache.is_symlink());
+        assert_eq!(outside.as_file().metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn batch_save_persists_distinct_small_files_and_serial_large_file() {
+        let (_dir, store) = project();
+        for i in 0..66 {
+            fs::write(
+                store.root.join(format!("file{i}")),
+                format!("entry-{}", i % 33),
+            )
+            .unwrap();
+        }
+        fs::write(store.root.join("large"), vec![42; BATCH_BYTES + 1]).unwrap();
+        let tree = scan(&store, &Tree::new(), true).unwrap();
+        assert_eq!(scan(&store, &tree, false).unwrap(), tree);
+        for (path, entry) in &tree {
+            assert_eq!(
+                store.blob(&entry.hash).unwrap(),
+                read(&store.root, path).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn status_is_read_only_and_save_records_only_managed_files() {
+        let (_dir, store) = project();
+        for path in [".git", "build", "builder"] {
+            fs::create_dir(store.root.join(path)).unwrap();
+        }
+        fs::write(store.root.join(".flowignore"), "# local products\nbuild/\n").unwrap();
+        for path in [
+            ".git/config",
+            "build/result",
+            "builder/readme",
+            ".env",
+            ".env.prod",
+            ".env.example",
+        ] {
+            fs::write(store.root.join(path), path).unwrap();
+        }
+        let status = scan(&store, &Tree::new(), false).unwrap();
+        assert_eq!(
+            status.keys().map(String::as_str).collect::<Vec<_>>(),
+            [".env.example", ".flowignore", "builder/readme"]
+        );
+        assert!(store.blob(&status["builder/readme"].hash).is_err());
+        assert_eq!(scan(&store, &Tree::new(), true).unwrap(), status);
+        assert_eq!(
+            store.blob(&status["builder/readme"].hash).unwrap(),
+            b"builder/readme"
+        );
+        fs::write(store.root.join(".flowignore"), "build\nbuilder/\n").unwrap();
+        assert!(scan(&store, &status, false)
+            .unwrap()
+            .contains_key("builder/readme"));
+        fs::remove_file(store.root.join("builder/readme")).unwrap();
+        assert!(!scan(&store, &status, false)
+            .unwrap()
+            .contains_key("builder/readme"));
+        fs::remove_dir(store.root.join("builder")).unwrap();
+        fs::write(store.root.join("builder"), b"ignored").unwrap();
+        let saved = scan(&store, &status, true).unwrap();
+        assert!(!saved.contains_key("builder"));
+        assert!(!saved.contains_key("builder/readme"));
+        let ignored_id = blake3::hash(b"ignored").to_hex();
+        assert!(store.blob(&ignored_id).is_err());
+    }
+
+    #[test]
+    fn managed_deletions_and_file_directory_replacements_preserve_unrelated_data() {
+        let (_dir, store) = project();
+        let a = Tree::from([
+            ("src".into(), entry(&store, b"file", REGULAR)),
+            ("gone".into(), entry(&store, b"binary\0\xff", REGULAR)),
+        ]);
+        let b = Tree::from([("src/main".into(), entry(&store, b"", REGULAR))]);
+        fs::write(store.root.join(".env"), b"local").unwrap();
+        checkout(&store, &Tree::new(), &a).unwrap();
+        checkout(&store, &a, &b).unwrap();
+        assert_eq!(scan(&store, &b, false).unwrap(), b);
+        assert!(!store.root.join("gone").exists());
+        checkout(&store, &b, &a).unwrap();
+        assert_eq!(scan(&store, &a, false).unwrap(), a);
+        assert_eq!(read(&store.root, ".env").unwrap(), b"local");
+    }
+
+    #[test]
+    fn ignored_files_and_directories_block_collisions_before_change() {
+        let (_dir, store) = project();
+        let file = entry(&store, b"original", REGULAR);
+        let old = Tree::from([
+            ("a".into(), file.clone()),
+            ("src/child".into(), file.clone()),
+        ]);
+        checkout(&store, &Tree::new(), &old).unwrap();
+        fs::write(store.root.join("src/.env"), b"secret").unwrap();
+        for path in ["src/.env", "src", "src/.env/config"] {
+            let new = Tree::from([(path.into(), file.clone())]);
+            assert!(checkout(&store, &old, &new).is_err());
+            assert_eq!(scan(&store, &old, false).unwrap(), old);
+            assert_eq!(read(&store.root, "src/.env").unwrap(), b"secret");
+        }
+    }
+
+    #[test]
+    fn dirty_work_or_missing_blobs_cannot_partially_replace_clean_files() {
+        let (_dir, store) = project();
+        let old = Tree::from([("work".into(), entry(&store, b"original", REGULAR))]);
+        checkout(&store, &Tree::new(), &old).unwrap();
+        let new = Tree::from([(
+            "new".into(),
+            Entry {
+                hash: "f".repeat(64),
+                mode: REGULAR,
+            },
+        )]);
+        assert!(checkout(&store, &old, &new).is_err());
+        assert_eq!(read(&store.root, "work").unwrap(), b"original");
+        fs::write(store.root.join("extra"), b"new").unwrap();
+        assert!(checkout(&store, &old, &Tree::new()).is_err());
+        fs::remove_file(store.root.join("extra")).unwrap();
+        fs::write(store.root.join("work"), b"changed").unwrap();
+        assert!(checkout(&store, &old, &Tree::new()).is_err());
+        assert_eq!(read(&store.root, "work").unwrap(), b"changed");
+    }
+
+    #[test]
+    fn invalid_link_targets_fail_without_reading_them() {
+        for target in [
+            "",
+            "/outside",
+            "../../outside",
+            "..//../secret",
+            "../.git/config",
+            "../.FLOW/state",
+            "C:/absolute",
+            "..\\outside",
+        ] {
+            assert!(
+                validate_link("dir/x", target.as_bytes()).is_err(),
+                "{target}"
+            );
+        }
+        assert!(validate_link("dir/x", b"../inside").is_ok());
+        assert!(validate_link(".flowignore", b"inside").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_files_and_link_text_round_trip() {
+        let (_dir, store) = project();
+        let tree = Tree::from([
+            ("run".into(), entry(&store, b"#!/bin/sh", EXECUTABLE)),
+            ("sub/run".into(), entry(&store, b"../run", SYMLINK)),
+        ]);
+        checkout(&store, &Tree::new(), &tree).unwrap();
+        assert_eq!(scan(&store, &tree, true).unwrap(), tree);
+        assert_eq!(read(&store.root, "sub/run").unwrap(), b"../run");
+        let plain = Tree::from([("run".into(), entry(&store, b"#!/bin/sh", REGULAR))]);
+        checkout(&store, &tree, &plain).unwrap();
+        assert_eq!(scan(&store, &plain, false).unwrap(), plain);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_cannot_escape_through_other_links_or_ignored_paths() {
+        let (_dir, store) = project();
+        let tree = Tree::from([
+            ("d/link".into(), entry(&store, b"..", SYMLINK)),
+            ("x".into(), entry(&store, b"d/link/../outside", SYMLINK)),
+        ]);
+        assert!(check_snapshot(&store, &tree).is_err());
+        assert!(checkout(&store, &Tree::new(), &tree).is_err());
+        assert!(!store.root.join("d").exists());
+        let outside = tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), store.root.join(".env")).unwrap();
+        fs::write(outside.path().join("file"), b"protected").unwrap();
+        assert!(read(&store.root, ".env/file").is_err());
+        for (path, kind) in [(".env/file", REGULAR), ("shortcut", SYMLINK)] {
+            let injection = Tree::from([(path.into(), entry(&store, b".env/file", kind))]);
+            // Untracked files should affect local materialization only.
+            assert!(check_snapshot(&store, &injection).is_ok());
+            assert!(checkout(&store, &Tree::new(), &injection).is_err());
+        }
+        assert_eq!(fs::read(outside.path().join("file")).unwrap(), b"protected");
+    }
+}
