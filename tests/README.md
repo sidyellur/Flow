@@ -19,6 +19,8 @@ With `FLOW_SERVER` set, the suite starts a server on an ephemeral loopback port 
 
 For an existing **test** deployment, unset `FLOW_SERVER` and set `FLOW_URL`, `FLOW_TOKEN`, and `FLOW_BIN`. The restart check is skipped in this mode. With either setup the suite covers sparse CLI edits, local recovery, concurrent saves and integrations, idempotency, conflicts, repository boundaries, review and path policy, and index rebuilding. It exercises correctness on small workloads. Use the separate benchmarks for performance comparisons.
 
+`test_cross_mode.py` runs the same merge scenarios through a local project and a server checkout and requires matching decisions, conflict reports and resulting files. Two known reporting differences are marked as expected failures and tracked in [issue 4](https://github.com/sidyellur/Flow/issues/4).
+
 ## Repository round trip
 
 To check the repository itself, set `FLOW_URL` and `FLOW_TOKEN` to an isolated local test deployment. Run `python3 tests/source_roundtrip.py` from this Git checkout with Git, tar, and a built CLI available. This copies all committed files at HEAD into a **new** repository on the configured Flow server and compares every path and byte after reopening. It leaves that test repository on the server. No Git history, permissions, or uncommitted files are imported.
