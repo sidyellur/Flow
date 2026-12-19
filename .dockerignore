@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!migrations/
+**/target
+**/.flow
+**/.env
