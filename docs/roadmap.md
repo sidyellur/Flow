@@ -2,6 +2,10 @@
 
 [V1 tracking issue](https://github.com/sidyellur/Flow/issues/1) · [Measurements](../benchmarks/README.md)
 
+## Filesystem monitoring in 0.4.0
+
+An [optional local watcher](monitor.md) narrows inspections and saves to changed paths on Linux. Local saves also batch durable writes. The [everyday benchmark](../benchmarks/MONITOR.md) compares both tools with and without filesystem monitoring.
+
 ## Incremental saves and storage in 0.3.0
 
 Linux saves can reuse verified file metadata. Large saves write packs directly and `flow pack` compacts a local project on demand. See [storage and compatibility](local.md#compact-a-local-project) and the [Git comparison](../benchmarks/OFFLINE.md).

@@ -19,6 +19,10 @@ flow doctor
 
 To keep using this binary in future shells, add its absolute `bin` directory to your path. Read [local projects](docs/local.md), [Git exchange](docs/git.md), and [local recovery](docs/recovery.md). Only import and export require Git. Preserve your original repositories during evaluation.
 
+## Optional Linux monitoring
+
+In a local checkout, run `flow monitor start` once. Use `flow monitor status` to inspect the worker and `flow monitor stop` to stop it. For memory-mapped or external writes, set `FLOW_NO_MONITOR=1` for full reads. See the [monitor guide](docs/monitor.md) before enabling it.
+
 ## Optional shared server
 
 Install Docker with Compose v2 and OpenSSL. From the extracted directory, run the following in one terminal. Compose packages the included server binary, downloads Debian and PostgreSQL images if needed, and starts the HTTP service on loopback. The credentials file is generated once per deployment.
