@@ -434,9 +434,9 @@ mod hints {
             Some(*hash.finalize().as_bytes())
         }
 
-        pub fn finish(&self, root: &Path, keys: &[u8]) -> Result<()> {
-            let dir = root.join(".flow");
-            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        pub fn finish(&self, store: &Store, keys: &[u8]) -> Result<()> {
+            let dir = store.root.join(".flow");
+            let mut tmp = store.temporary()?;
             tmp.write_all(keys)?;
             tmp.write_all(blake3::hash(keys).as_bytes())?;
             tmp.persist(dir.join(NAME))?;
@@ -570,6 +570,7 @@ impl Walk<'_> {
 }
 
 enum Purpose {
+    VerifiedSave,
     Save,
     Verify,
     Inspect,
@@ -583,6 +584,24 @@ pub fn scan(store: &Store, tracked: &Tree, save: bool) -> Result<Tree> {
         tracked,
         if save { Purpose::Save } else { Purpose::Verify },
     )
+}
+
+pub fn verified_save(store: &Store, tracked: &Tree) -> Result<Tree> {
+    collect(store, tracked, Purpose::VerifiedSave)
+}
+
+// A full read may have discovered an edit invisible to the timestamp index.
+// Discard only the disposable index. A missing index forces new content reads.
+pub fn discard_index(store: &Store) {
+    #[cfg(target_os = "linux")]
+    {
+        let path = store.root.join(".flow").join(hints::NAME);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = store;
 }
 
 pub fn inspect(store: &Store, tracked: &Tree) -> Result<Tree> {
@@ -663,12 +682,12 @@ impl<'a> Scanner<'a> {
 }
 
 fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
-    let save = matches!(purpose, Purpose::Save);
+    let save = matches!(purpose, Purpose::Save | Purpose::VerifiedSave);
     let walk = Walk {
         tracked,
         rules: ignore_rules(read_ignore(&store.root)?.as_deref())?,
         #[cfg(target_os = "linux")]
-        cache: if matches!(purpose, Purpose::Verify) {
+        cache: if matches!(purpose, Purpose::Verify | Purpose::VerifiedSave) {
             None
         } else {
             hints::Cache::open(&store.root, tracked.len(), save)
@@ -696,7 +715,7 @@ fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
     #[cfg(target_os = "linux")]
     if let Some(cache) = walk.cache {
         if inventory.keys.len() > reused && files.len() <= 524288 {
-            let _ = cache.finish(&store.root, inventory.keys.as_flattened());
+            let _ = cache.finish(store, inventory.keys.as_flattened());
         }
     }
     Ok(files)
@@ -797,7 +816,24 @@ fn stage_file(file: &Path, mode: u32, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[path = "checkout.rs"]
+mod checkout;
+pub use checkout::{resume, transition, Publication};
+
+// Fresh imports and recovery destinations do not have an earlier active
+// workspace to roll back to. Existing workspaces use transition instead.
 pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
+    let dir = TempDir::with_prefix_in("stage-", store.root.join(".flow"))?;
+    install(store, old, new, dir.path(), || Ok(()))
+}
+
+fn install(
+    store: &Store,
+    old: &Tree,
+    new: &Tree,
+    dir: &Path,
+    prepare: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     validate_tree(old)?;
     validate_tree(new)?;
     let changed: BTreeSet<_> = old
@@ -814,7 +850,8 @@ pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
         fs::symlink_metadata(&meta)?.is_dir(),
         "invalid .flow directory"
     );
-    let stage = TempDir::with_prefix_in("stage-", &meta)?;
+    let stage = dir.join("stage");
+    fs::create_dir(&stage)?;
     let mut links = Links::new();
     for (path, entry) in new {
         if entry.mode != SYMLINK && !changed.contains(path) {
@@ -829,7 +866,7 @@ pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
             links.insert(path.clone(), str::from_utf8(&bytes)?.to_owned());
         }
         if changed.contains(path) {
-            stage_file(&stage.path().join(path), entry.mode, &bytes)
+            stage_file(&stage.join(path), entry.mode, &bytes)
                 .with_context(|| format!("staging {path}. Use a case-sensitive filesystem."))?;
         }
     }
@@ -843,56 +880,42 @@ pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
         }
     }
 
-    // Keep recovery data on any installation error or interrupted swap.
-    let backup = TempDir::with_prefix_in("recovery-", &meta)?.keep();
-    let install = || -> Result<()> {
-        for path in &changed {
-            if let Some(entry) = old.get(*path) {
-                let file = root.join(path);
-                let original = backup.join(path);
-                fs::create_dir_all(original.parent().unwrap())?;
-                fs::rename(&file, &original)?;
-                let metadata = fs::symlink_metadata(&original)?;
-                let kind = mode(&metadata, path)?;
-                ensure!(
-                    kind == entry.mode
-                        && blake3::hash(&content(&original, path, kind, metadata.len())?)
-                            .to_hex()
-                            .as_str()
-                            == entry.hash,
-                    "concurrent local edit at {path}"
-                );
-                for dir in file.ancestors().skip(1) {
-                    if dir == root || fs::remove_dir(dir).is_err() {
-                        break;
-                    }
+    let backup = dir.join("backup");
+    fs::create_dir(&backup)?;
+    prepare()?;
+    for path in &changed {
+        if let Some(entry) = old.get(*path) {
+            let file = root.join(path);
+            let original = backup.join(path);
+            fs::create_dir_all(original.parent().unwrap())?;
+            fs::rename(&file, &original)?;
+            let metadata = fs::symlink_metadata(&original)?;
+            let kind = mode(&metadata, path)?;
+            ensure!(
+                kind == entry.mode
+                    && blake3::hash(&content(&original, path, kind, metadata.len())?)
+                        .to_hex()
+                        .as_str()
+                        == entry.hash,
+                "concurrent local edit at {path}"
+            );
+            for dir in file.ancestors().skip(1) {
+                if dir == root || fs::remove_dir(dir).is_err() {
+                    break;
                 }
             }
         }
-        // Hard links have create-new semantics. Never overwrite edits made
-        // after preflight, including ignored files and dangling links.
-        for path in &changed {
-            if let Some(entry) = new.get(*path) {
-                destination(root, path, &Tree::new())?;
-                let file = root.join(path);
-                fs::create_dir_all(file.parent().unwrap())?;
-                #[cfg(unix)]
-                if entry.mode == SYMLINK {
-                    std::os::unix::fs::symlink(&links[*path], file)?;
-                    continue;
-                }
-                fs::hard_link(stage.path().join(path), file)?;
-            }
+    }
+    // Link even symlinks from staging, so rollback can identify the exact
+    // directory entry we installed. A hard link never overwrites a new edit.
+    for path in &changed {
+        if new.contains_key(*path) {
+            destination(root, path, &Tree::new())?;
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::hard_link(stage.join(path), file)?;
         }
-        Ok(())
-    };
-    install().with_context(|| {
-        format!(
-            "checkout incomplete. Inspect saved files in {}",
-            backup.display()
-        )
-    })?;
-    fs::remove_dir_all(backup)?;
+    }
     Ok(())
 }
 

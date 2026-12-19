@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import mmap
 import os
 from pathlib import Path
 import struct
@@ -227,6 +228,25 @@ class IncrementalSave(unittest.TestCase):
                 revision = self.save(name)
                 self.assertEqual(self.flow("show", revision, "src/f0"), fresh)
         self.check_saved(snapshot(self.root))
+
+    def test_unchanged_stat_after_writable_mapping_and_verify(self):
+        path = self.src / "f7"
+        with path.open("r+b") as file, mmap.mmap(file.fileno(), 0) as view:
+            # Dirty the page without changing its bytes and allow Flow to cache
+            # its timestamp. The next store may cause no further timestamp change.
+            view[:] = view[:]
+            time.sleep(2.1)
+            self.flow("status")
+            view[:] = b"mapped!\n"
+        self.assertIn(b"src/f7", self.flow("status", "--verify"))
+        self.assertIn(b"mapped!", self.flow("diff", "--verify"))
+        self.flow("save", "--verify", "mapped write")
+        self.assertEqual(self.flow("show", "HEAD", "src/f7"), b"mapped!\n")
+
+    def test_verified_save_reads_every_file_without_inspection(self):
+        (self.src / "f4").write_bytes(b"edit\n")
+        observed = files_read(self.src, lambda: self.flow("save", "read everything", "--verify"))
+        self.assertEqual(observed, {p.name for p in self.src.iterdir()})
 
     def test_index_symlink_is_never_written_through(self):
         self.data("status")

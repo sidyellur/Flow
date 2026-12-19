@@ -107,9 +107,18 @@ enum Command {
         branch: Option<String>,
     },
     /// See local edits, saved work, target progress and known conflicts.
-    Status,
+    Status {
+        /// Read file contents even when timestamps and monitor events imply no change.
+        #[arg(long)]
+        verify: bool,
+    },
     /// Save all local edits as an immutable workspace revision.
-    Save { message: String },
+    Save {
+        message: String,
+        /// Read file contents even when timestamps and monitor events imply no change.
+        #[arg(long)]
+        verify: bool,
+    },
     /// Integrate saved work into its target, subject to checks and review.
     Submit {
         /// Publish this saved snapshot to the connected server.
@@ -125,7 +134,11 @@ enum Command {
         expected_target: Option<String>,
     },
     /// Inspect local edits relative to the last saved revision.
-    Diff,
+    Diff {
+        /// Read file contents even when timestamps and monitor events imply no change.
+        #[arg(long)]
+        verify: bool,
+    },
     /// Show history of the current workspace.
     History {
         #[arg(long, default_value_t = 100)]
@@ -472,8 +485,8 @@ impl Cli {
                     ),
                 )
             }
-            Status => local.status(self, &api, target_head()?),
-            Save { message } => {
+            Status { .. } => local.status(self, &api, target_head()?),
+            Save { message, .. } => {
                 let revision = local.save(&api, message)?;
                 self.print(
                     &revision,
@@ -540,7 +553,7 @@ impl Cli {
                 }
                 self.outcome(&outcome, &ws.head)
             }
-            Diff => local.diff(self, &api),
+            Diff { .. } => local.diff(self, &api),
             History { limit, path } => {
                 let history = api.history(&ws.head, *limit, path.as_deref())?;
                 let lines = history

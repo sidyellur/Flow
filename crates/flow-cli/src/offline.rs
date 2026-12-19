@@ -15,7 +15,7 @@ use std::{
     io::Write,
     path::PathBuf,
 };
-use tempfile::NamedTempFile;
+use working::Publication;
 
 pub fn find() -> Result<Option<PathBuf>> {
     let cwd = env::current_dir()?;
@@ -63,10 +63,11 @@ fn resolve(store: &Store, spec: &str) -> Result<String> {
 
 pub(crate) fn cache<T: serde::Serialize>(store: &Store, name: &str, data: &T) -> Result<()> {
     let dir = store.root.join(".flow");
-    let mut tmp = NamedTempFile::new_in(&dir)?;
+    let mut tmp = store.temporary()?;
     tmp.write_all(&serde_json::to_vec(data)?)?;
     tmp.as_file().sync_all()?;
     tmp.persist(dir.join(name))?;
+    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -86,6 +87,7 @@ enum Scan {
     Inspect,
     Verify,
     Save,
+    VerifiedSave,
 }
 
 // Explicitly restored files stay visible even if a later ignore rule would
@@ -103,6 +105,7 @@ fn scan(store: &Store, old: &Tree, mode: Scan) -> Result<Tree> {
         Scan::Inspect => working::inspect(store, tracked),
         Scan::Verify => working::scan(store, tracked, false),
         Scan::Save => working::scan(store, tracked, true),
+        Scan::VerifiedSave => working::verified_save(store, tracked),
     };
     if let Some(rev) = restored(store)? {
         let mut tracked = store.revision(&rev)?.tree;
@@ -114,7 +117,10 @@ fn scan(store: &Store, old: &Tree, mode: Scan) -> Result<Tree> {
 
 pub(crate) fn require_clean(store: &Store, old: &Tree) -> Result<()> {
     if let Some(p) = changed(old, &scan(store, old, Scan::Verify)?).first() {
-        bail!("Local edits at {p}. Save or move them before continuing.");
+        // Invalidate both hints in case a mapped write changed no stat fields.
+        working::discard_index(store);
+        let _ = monitor::begin(store);
+        bail!("Local edits at {p}. Check 'flow status --verify', then run 'flow save --verify MESSAGE' or move the edits before continuing.");
     }
     // The user may have manually reverted the entire restore. Do not let an
     // old hint accidentally track ignored build output on a subsequent visit.
@@ -231,12 +237,20 @@ fn delta(
     monitored::changes(store, old, paths, save)
 }
 
-fn inspect(store: &Store, old: &Tree) -> Result<monitored::Changes> {
+fn inspect(store: &Store, old: &Tree, verify: bool) -> Result<monitored::Changes> {
     let ticket = monitor::begin(store);
-    let (changes, fast) = if let Some(changes) = delta(store, old, ticket.as_ref(), false)? {
+    let candidates = ticket.as_ref().filter(|_| !verify);
+    let (changes, fast) = if let Some(changes) = delta(store, old, candidates, false)? {
         (changes, true)
     } else {
-        let files = scan(store, old, Scan::Inspect)?;
+        let files = scan(
+            store,
+            old,
+            if verify { Scan::Verify } else { Scan::Inspect },
+        )?;
+        if verify {
+            working::discard_index(store);
+        }
         let changes = changed(old, &files)
             .into_iter()
             .map(|path| (path.to_owned(), files.get(path).cloned()))
@@ -256,15 +270,22 @@ fn inspect(store: &Store, old: &Tree) -> Result<monitored::Changes> {
 #[cfg(target_os = "linux")]
 pub(crate) fn warm_monitor(store: &Store) -> Result<()> {
     let current = &store.state.workspaces[&store.state.active];
-    inspect(store, &store.revision(&current.head)?.tree)?;
+    inspect(store, &store.revision(&current.head)?.tree, false)?;
     Ok(())
 }
 
-fn save(store: &mut Store, ws: &Workspace, active: &str, message: &str) -> Result<String> {
+fn save(
+    store: &mut Store,
+    ws: &Workspace,
+    active: &str,
+    message: &str,
+    verify: bool,
+) -> Result<String> {
     let mut tree = store.revision(&ws.head)?.tree;
     let ticket = monitor::begin(store);
     let (id, fast) = store.save_transaction(&format!("Save {active}: {message}"), |store| {
-        let fast = if let Some(changes) = delta(store, &tree, ticket.as_ref(), true)? {
+        let candidates = ticket.as_ref().filter(|_| !verify);
+        let fast = if let Some(changes) = delta(store, &tree, candidates, true)? {
             ensure!(
                 !changes.is_empty(),
                 "No local edits to save. Run 'flow status'."
@@ -278,7 +299,15 @@ fn save(store: &mut Store, ws: &Workspace, active: &str, message: &str) -> Resul
             }
             true
         } else {
-            let files = scan(store, &tree, Scan::Save)?;
+            let files = scan(
+                store,
+                &tree,
+                if verify {
+                    Scan::VerifiedSave
+                } else {
+                    Scan::Save
+                },
+            )?;
             ensure!(files != tree, "No local edits to save. Run 'flow status'.");
             tree = files;
             false
@@ -293,10 +322,10 @@ fn save(store: &mut Store, ws: &Workspace, active: &str, message: &str) -> Resul
     Ok(id)
 }
 
-fn diff(cli: &Cli, store: &Store, old: &Tree) -> Result<()> {
+fn diff(cli: &Cli, store: &Store, old: &Tree, verify: bool) -> Result<()> {
     let mut out = String::new();
     let mut rows = Vec::new();
-    for (path, entry) in inspect(store, old)? {
+    for (path, entry) in inspect(store, old, verify)? {
         let path = path.as_str();
         let before = old.get(path);
         let after = entry.as_ref();
@@ -359,9 +388,9 @@ pub(crate) fn report_conflict(store: &Store, list: Vec<Conflict>) -> Result<anyh
     .into())
 }
 
-fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree) -> Result<()> {
+fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree, verify: bool) -> Result<()> {
     let target = &store.state.branches[&ws.branch];
-    let changes = inspect(store, old)?;
+    let changes = inspect(store, old, verify)?;
     let list = conflicts(store)?;
     let phase = if !list.is_empty() {
         "conflict"
@@ -423,8 +452,17 @@ pub fn auto_backup(cli: &Cli, store: Result<&Store>) {
 }
 
 pub fn run(cli: &Cli, mut store: Store) -> Result<()> {
+    working::resume(&store)?;
     let before = store.head().to_owned();
     let result = dispatch(cli, &mut store);
+    // Resolve the journal against the durable publication point on success
+    // and error alike, including failures inside Store::persist.
+    if let Err(recovery) = working::resume(&store) {
+        return match result {
+            Err(error) => Err(recovery.context(format!("Checkout failed ({error:#})"))),
+            Ok(()) => Err(recovery),
+        };
+    }
     if before != store.head() {
         auto_backup(cli, Ok(&store));
     }
@@ -516,8 +554,8 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
         Approve { .. } | Reviews => bail!(
             "Review policy belongs to a shared server. Run this command from a server checkout."
         ),
-        Status => status(cli, store, &ws, &old()?),
-        Diff => diff(cli, store, &old()?),
+        Status { verify } => status(cli, store, &ws, &old()?, *verify),
+        Diff { verify } => diff(cli, store, &old()?, *verify),
         History { limit, path } => history(cli, store, &ws.head, *limit, path.as_deref()),
         Show { revision, path } => {
             let id = resolve(store, revision)?;
@@ -540,8 +578,8 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
             );
             cli.print(json!({"commit":metadata(&id,&rev),"changes":patch}), human)
         }
-        Save { message } => {
-            let id = save(store, &ws, &active, message)?;
+        Save { message, verify } => {
+            let id = save(store, &ws, &active, message, *verify)?;
             cli.print(
                 json!({"id":id}),
                 format!(
@@ -554,8 +592,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
             let tree = old()?;
             require_clean(store, &tree)?;
             let id = resolve(store, revision)?;
-            let new = store.revision(&id)?;
-            working::checkout(store, &tree, &new.tree)?;
+            working::transition(store, &tree, &id, Publication::Restore)?;
             cache(store, "restored.json", &(&active, &ws.head, &id))?;
             cli.print(
                 json!({"restored":id}),
@@ -576,7 +613,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
                 new.tree.clone(),
                 &format!("Undo {}", ws.head),
             )?;
-            working::checkout(store, &rev.tree, &new.tree)?;
+            working::transition(store, &rev.tree, &id, Publication::Operation)?;
             store.state.workspaces.get_mut(&active).unwrap().head = id.clone();
             store.persist(&format!("Undo {} in {active}", ws.head))?;
             cli.print(
@@ -630,7 +667,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
             let id = integrate(store, &ws.head, &source, false)?;
             let mut new = ws.clone();
             if id != ws.head {
-                working::checkout(store, &tree, &store.revision(&id)?.tree)?;
+                working::transition(store, &tree, &id, Publication::Operation)?;
                 new.head = id.clone();
                 store.state.workspaces.insert(active.clone(), new.clone());
                 store.persist(&format!("Merge {source} into {active}"))?;
@@ -748,6 +785,8 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
                 task.to_owned()
             };
             validate_name(&name).map_err(anyhow::Error::msg)?;
+            // The local store also uses path rules (including reserved names).
+            validate_path(&name).map_err(anyhow::Error::msg)?;
             ensure!(
                 !store.state.workspaces.contains_key(&name),
                 "Workspace exists. Use 'flow switch {name}'."
@@ -768,7 +807,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
             if start {
                 let tree = old()?;
                 require_clean(store, &tree)?;
-                working::checkout(store, &tree, &store.revision(&new.head)?.tree)?;
+                working::transition(store, &tree, &new.head, Publication::Operation)?;
                 store.state.active = name.clone();
             }
             store.state.workspaces.insert(name.clone(), new.clone());
@@ -789,7 +828,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
                 .clone();
             let tree = old()?;
             require_clean(store, &tree)?;
-            working::checkout(store, &tree, &store.revision(&new.head)?.tree)?;
+            working::transition(store, &tree, &new.head, Publication::Operation)?;
             store.state.active = name.clone();
             store.persist(&format!("Switch to {name}"))?;
             cli.print(
