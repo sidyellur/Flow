@@ -1,0 +1,221 @@
+{
+  "system": "flow",
+  "owners": 10,
+  "agents": 1000,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.63357,
+  "hot_files": 5,
+  "disk_bytes": {
+    "provision": {
+      "checkouts": 0,
+      "objects_allocated": 352083968,
+      "pg_database_size": 389248691
+    },
+    "open": {
+      "checkouts": 57344000,
+      "objects_allocated": 352083968,
+      "pg_database_size": 389551795
+    },
+    "save": {
+      "checkouts": 81510400,
+      "objects_allocated": 352083968,
+      "pg_database_size": 389551795
+    },
+    "replicate": {
+      "checkouts": 81510400,
+      "objects_allocated": 357208064,
+      "pg_database_size": 391837363
+    },
+    "integrate": {
+      "checkouts": 82288640,
+      "objects_allocated": 357208064,
+      "pg_database_size": 424040115
+    },
+    "recovery": {
+      "checkouts": 88190976,
+      "objects_allocated": 357601280,
+      "pg_database_size": 436885171
+    }
+  },
+  "open": {
+    "wall_s": 2.983948,
+    "agents_per_s": 335.13,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 133.536,
+      "p95_ms": 225.338,
+      "p100_ms": 381.755
+    },
+    "completion": {
+      "p50_ms": 1718.142,
+      "p95_ms": 2917.23,
+      "p100_ms": 2983.948
+    }
+  },
+  "save": {
+    "wall_s": 0.936136,
+    "agents_per_s": 1068.22,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 42.649,
+      "p95_ms": 77.602,
+      "p100_ms": 127.067
+    },
+    "completion": {
+      "p50_ms": 508.486,
+      "p95_ms": 921.879,
+      "p100_ms": 936.136
+    }
+  },
+  "replicate": {
+    "wall_s": 3.471571,
+    "agents_per_s": 288.05,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 158.943,
+      "p95_ms": 227.916,
+      "p100_ms": 276.265
+    },
+    "completion": {
+      "p50_ms": 1846.189,
+      "p95_ms": 3372.008,
+      "p100_ms": 3471.571
+    }
+  },
+  "integrate": {
+    "wall_s": 10.16264,
+    "agents_per_s": 98.4,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 440.421,
+      "p95_ms": 830.663,
+      "p100_ms": 1152.154
+    },
+    "completion": {
+      "p50_ms": 3929.647,
+      "p95_ms": 9641.526,
+      "p100_ms": 10162.64
+    }
+  },
+  "shared_history_size": 1811,
+  "integrated": 905,
+  "conflicts": 95,
+  "repo": "hybrid-59579831ea8156fb",
+  "verified_agents": 1000,
+  "total_s": 14.570347,
+  "recovery": {
+    "wall_s": 3.078434,
+    "recovered": 95,
+    "rejection_to_integration": {
+      "p50_ms": 7488.496,
+      "p95_ms": 9680.673,
+      "p100_ms": 9747.945
+    },
+    "attempts_per_change": 1.095,
+    "attempt_histogram": {
+      "1": 905,
+      "2": 95
+    },
+    "attempts_by_rejected_agent": {
+      "agent0000": 2,
+      "agent0066": 2,
+      "agent0077": 2,
+      "agent0088": 2,
+      "agent0099": 2,
+      "agent0100": 2,
+      "agent0111": 2,
+      "agent0122": 2,
+      "agent0133": 2,
+      "agent0144": 2,
+      "agent0155": 2,
+      "agent0166": 2,
+      "agent0177": 2,
+      "agent0188": 2,
+      "agent0199": 2,
+      "agent0200": 2,
+      "agent0211": 2,
+      "agent0222": 2,
+      "agent0233": 2,
+      "agent0244": 2,
+      "agent0255": 2,
+      "agent0266": 2,
+      "agent0277": 2,
+      "agent0288": 2,
+      "agent0299": 2,
+      "agent0300": 2,
+      "agent0311": 2,
+      "agent0322": 2,
+      "agent0333": 2,
+      "agent0344": 2,
+      "agent0355": 2,
+      "agent0366": 2,
+      "agent0377": 2,
+      "agent0388": 2,
+      "agent0399": 2,
+      "agent0400": 2,
+      "agent0411": 2,
+      "agent0422": 2,
+      "agent0433": 2,
+      "agent0444": 2,
+      "agent0455": 2,
+      "agent0466": 2,
+      "agent0477": 2,
+      "agent0488": 2,
+      "agent0499": 2,
+      "agent0500": 2,
+      "agent0511": 2,
+      "agent0522": 2,
+      "agent0533": 2,
+      "agent0544": 2,
+      "agent0555": 2,
+      "agent0566": 2,
+      "agent0577": 2,
+      "agent0588": 2,
+      "agent0599": 2,
+      "agent0600": 2,
+      "agent0611": 2,
+      "agent0622": 2,
+      "agent0633": 2,
+      "agent0644": 2,
+      "agent0655": 2,
+      "agent0666": 2,
+      "agent0677": 2,
+      "agent0688": 2,
+      "agent0699": 2,
+      "agent0700": 2,
+      "agent0711": 2,
+      "agent0722": 2,
+      "agent0733": 2,
+      "agent0744": 2,
+      "agent0755": 2,
+      "agent0766": 2,
+      "agent0777": 2,
+      "agent0788": 2,
+      "agent0799": 2,
+      "agent0800": 2,
+      "agent0811": 2,
+      "agent0822": 2,
+      "agent0833": 2,
+      "agent0844": 2,
+      "agent0855": 2,
+      "agent0866": 2,
+      "agent0877": 2,
+      "agent0888": 2,
+      "agent0899": 2,
+      "agent0900": 2,
+      "agent0911": 2,
+      "agent0922": 2,
+      "agent0933": 2,
+      "agent0944": 2,
+      "agent0955": 2,
+      "agent0966": 2,
+      "agent0977": 2,
+      "agent0988": 2,
+      "agent0999": 2
+    },
+    "shared_history_size": 2000,
+    "share_pct": 17.44
+  },
+  "resolved_total_s": 17.648781
+}

@@ -1,0 +1,96 @@
+{
+  "system": "git",
+  "owners": 10,
+  "agents": 250,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.010629,
+  "hot_files": 5,
+  "disk_bytes": {
+    "provision": {
+      "checkouts": 0,
+      "bare": 147456
+    },
+    "open": {
+      "checkouts": 35840000,
+      "bare": 147456
+    },
+    "save": {
+      "checkouts": 41779200,
+      "bare": 147456
+    },
+    "replicate": {
+      "checkouts": 43827200,
+      "bare": 5357568
+    },
+    "integrate": {
+      "checkouts": 43827200,
+      "bare": 7700480
+    }
+  },
+  "open": {
+    "wall_s": 0.587501,
+    "agents_per_s": 425.53,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 86.625,
+      "p95_ms": 251.635,
+      "p100_ms": 311.923
+    },
+    "completion": {
+      "p50_ms": 249.205,
+      "p95_ms": 577.116,
+      "p100_ms": 587.501
+    }
+  },
+  "save": {
+    "wall_s": 0.330674,
+    "agents_per_s": 756.03,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 59.336,
+      "p95_ms": 95.857,
+      "p100_ms": 126.21
+    },
+    "completion": {
+      "p50_ms": 200.021,
+      "p95_ms": 327.486,
+      "p100_ms": 330.674
+    }
+  },
+  "replicate": {
+    "wall_s": 1.43296,
+    "agents_per_s": 174.46,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 254.109,
+      "p95_ms": 417.238,
+      "p100_ms": 775.059
+    },
+    "completion": {
+      "p50_ms": 791.646,
+      "p95_ms": 1397.953,
+      "p100_ms": 1432.96
+    }
+  },
+  "integrate": {
+    "wall_s": 2.10938,
+    "agents_per_s": 118.52,
+    "peak_active": 1,
+    "service": {
+      "p50_ms": 7.428,
+      "p95_ms": 12.163,
+      "p100_ms": 82.749
+    },
+    "completion": {
+      "p50_ms": 1085.874,
+      "p95_ms": 1987.647,
+      "p100_ms": 2109.38
+    }
+  },
+  "shared_history_size": 460,
+  "integrated": 230,
+  "conflicts": 20,
+  "verified_agents": 250,
+  "total_s": 3.873014
+}

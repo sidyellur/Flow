@@ -1,0 +1,124 @@
+{
+  "system": "git",
+  "owners": 10,
+  "agents": 100,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.026747,
+  "hot_files": 5,
+  "disk_bytes": {
+    "provision": {
+      "checkouts": 0,
+      "bare": 147456
+    },
+    "open": {
+      "checkouts": 14336000,
+      "bare": 147456
+    },
+    "save": {
+      "checkouts": 16711680,
+      "bare": 147456
+    },
+    "replicate": {
+      "checkouts": 17530880,
+      "bare": 2650112
+    },
+    "integrate": {
+      "checkouts": 17530880,
+      "bare": 3575808
+    },
+    "recovery": {
+      "checkouts": 18288640,
+      "bare": 3723264
+    }
+  },
+  "open": {
+    "wall_s": 0.210778,
+    "agents_per_s": 474.43,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 93.94,
+      "p95_ms": 174.309,
+      "p100_ms": 183.347
+    },
+    "completion": {
+      "p50_ms": 167.798,
+      "p95_ms": 208.699,
+      "p100_ms": 210.778
+    }
+  },
+  "save": {
+    "wall_s": 0.232822,
+    "agents_per_s": 429.51,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 88.78,
+      "p95_ms": 166.837,
+      "p100_ms": 201.621
+    },
+    "completion": {
+      "p50_ms": 149.431,
+      "p95_ms": 231.396,
+      "p100_ms": 232.822
+    }
+  },
+  "replicate": {
+    "wall_s": 0.61555,
+    "agents_per_s": 162.46,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 264.679,
+      "p95_ms": 354.843,
+      "p100_ms": 559.536
+    },
+    "completion": {
+      "p50_ms": 477.871,
+      "p95_ms": 604.627,
+      "p100_ms": 615.55
+    }
+  },
+  "integrate": {
+    "wall_s": 0.794721,
+    "agents_per_s": 125.83,
+    "peak_active": 1,
+    "service": {
+      "p50_ms": 7.513,
+      "p95_ms": 11.397,
+      "p100_ms": 21.6
+    },
+    "completion": {
+      "p50_ms": 412.864,
+      "p95_ms": 757.531,
+      "p100_ms": 794.721
+    }
+  },
+  "shared_history_size": 190,
+  "integrated": 95,
+  "conflicts": 5,
+  "verified_agents": 100,
+  "total_s": 1.643093,
+  "recovery": {
+    "wall_s": 0.093178,
+    "recovered": 5,
+    "rejection_to_integration": {
+      "p50_ms": 242.606,
+      "p95_ms": 423.84,
+      "p100_ms": 423.84
+    },
+    "attempts_per_change": 1.05,
+    "attempt_histogram": {
+      "1": 95,
+      "2": 5
+    },
+    "attempts_by_rejected_agent": {
+      "agent0055": 2,
+      "agent0066": 2,
+      "agent0077": 2,
+      "agent0088": 2,
+      "agent0099": 2
+    },
+    "shared_history_size": 199,
+    "share_pct": 5.37
+  },
+  "resolved_total_s": 1.736271
+}

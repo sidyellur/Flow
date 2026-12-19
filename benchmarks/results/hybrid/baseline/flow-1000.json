@@ -1,0 +1,96 @@
+{
+  "system": "flow",
+  "owners": 10,
+  "agents": 1000,
+  "workers": 48,
+  "bytes_per_agent": 512,
+  "provision_s": 0.889436,
+  "open": {
+    "wall_s": 2.193612,
+    "agents_per_s": 455.87,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 98.906,
+      "p95_ms": 162.708,
+      "p100_ms": 224.747
+    },
+    "completion": {
+      "p50_ms": 1099.061,
+      "p95_ms": 2132.788,
+      "p100_ms": 2193.612
+    }
+  },
+  "save": {
+    "wall_s": 0.855272,
+    "agents_per_s": 1169.22,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 37.57,
+      "p95_ms": 71.247,
+      "p100_ms": 157.633
+    },
+    "completion": {
+      "p50_ms": 450.51,
+      "p95_ms": 840.438,
+      "p100_ms": 855.272
+    }
+  },
+  "replicate": {
+    "wall_s": 3.158378,
+    "agents_per_s": 316.62,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 145.59,
+      "p95_ms": 211.457,
+      "p100_ms": 256.83
+    },
+    "completion": {
+      "p50_ms": 1638.314,
+      "p95_ms": 3080.523,
+      "p100_ms": 3158.378
+    }
+  },
+  "integrate": {
+    "wall_s": 16.766819,
+    "agents_per_s": 59.64,
+    "peak_active": 48,
+    "service": {
+      "p50_ms": 643.988,
+      "p95_ms": 1424.584,
+      "p100_ms": 2013.508
+    },
+    "completion": {
+      "p50_ms": 5430.954,
+      "p95_ms": 15788.232,
+      "p100_ms": 16766.819
+    }
+  },
+  "shared_history_size": 2000,
+  "repo": "hybrid-a0eb4a1b0591b4e3",
+  "activity": {
+    "connections": 1000,
+    "dispatch_s": 0.051043,
+    "pending_after_dispatch": 992,
+    "wall_s": 0.965238,
+    "completion": {
+      "p50_ms": 588.837,
+      "p95_ms": 931.775,
+      "p100_ms": 965.238
+    },
+    "verified_actors": 1000
+  },
+  "activity_hot": {
+    "connections": 1000,
+    "dispatch_s": 0.073124,
+    "pending_after_dispatch": 991,
+    "wall_s": 4.754613,
+    "completion": {
+      "p50_ms": 1626.953,
+      "p95_ms": 4502.766,
+      "p100_ms": 4754.613
+    },
+    "verified_actors": 1000
+  },
+  "verified_agents": 1000,
+  "total_s": 20.780469
+}

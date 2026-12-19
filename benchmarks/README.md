@@ -1,8 +1,14 @@
 # Comparing Flow and Git
 
+See [hybrid teams](HYBRID.md) for the ten-owner comparisons with Git and [everyday saves and history](HYBRID-SOLO.md) for the 0.5 CLI and server measurements.
+
 For a single developer with a full working copy, see [filesystem monitoring](MONITOR.md) for everyday edits and [the earlier local comparison](OFFLINE.md) for automatic packing, separate manual maintenance and disk usage. Local tests require no server or credentials.
 
 The [server results](RESULTS.md) and instructions below cover many independent assignments sharing a starting revision. These workloads exercise small, sparse edits and a single integration target. They exclude compilation, tests, model inference, bulk checkouts and remote hosting.
+
+## Track the hybrid comparison
+
+Run `python3 benchmarks/hybrid_report.py` to validate the recorded matrix and print CSV for all eight comparisons. Pass a results directory to check a new run with the same filenames and workload sizes. The report compares save through eventual integration, including recovery when contested. A positive `flow_time_saved_pct` means Flow used less wall time. Opening and provisioning are excluded. Keep host, storage, concurrency and tool versions with each new report.
 
 ## One developer at a terminal
 
