@@ -437,7 +437,31 @@ class ApiWorkflow(unittest.TestCase):
             result = self.api("GET", f"/merge-base?from={a}&to={b}", expected=[404])
             self.assertEqual(result["code"], "not_found")
 
-    def test_criss_cross_history_stops_on_multiple_merge_bases(self):
+    def test_fast_forward_and_history_across_the_recent_parent_window(self):
+        head = self.workspace("linear")
+        distant = self.workspace("distant")
+        interleaved = self.workspace("other")
+        values = [self.blob(b"even"), self.blob(b"odd")]
+        chain = [head]
+        for index in range(36):
+            path = "rare" if index == 0 else "ordinary"
+            head = self.save("linear", head, {path: values[index % 2]})
+            chain.append(head)
+            if index == 17:
+                self.save("other", interleaved, {"unrelated": values[0]})
+        for gap in (0, 1, 2, 32, 33, 36):
+            other = chain[-1 - gap]
+            for first, second in ((head, other), (other, head)):
+                self.assertEqual(self.api("GET", f"/merge-base?from={first}&to={second}")["id"], other)
+        self.assertEqual(self.submit("linear", head), head)
+        self.assertEqual(self.submit("distant", distant), head)
+        for limit in (1, 20, 36, 40):
+            history = self.api("GET", f"/history?at={head}&limit={limit}")
+            self.assertEqual([entry["id"] for entry in history], chain[::-1][:limit])
+        history = self.api("GET", f"/history?at={head}&path=rare&limit=1")
+        self.assertEqual([entry["id"] for entry in history], [chain[1]])
+
+    def test_criss_cross_history_joins_only_identical_trees(self):
         # A and B have common parent R. Each workspace now merges the other
         # original commit, creating opposite merges (A, B) and (B, A).
         # Both A and B are maximal common ancestors of the new workspace tips.
@@ -455,9 +479,22 @@ class ApiWorkflow(unittest.TestCase):
         out = self.api("GET", f"/merge-base?from={a}&to={b}", expected=[409])
         self.assertEqual(out["code"], "ambiguous_base")
         dest = self.submit("a", a)
-        failed = self.api("POST", "/submissions", self.submission("b", b), expected=[409])
+        for name in ("different", "identical"):
+            self.api("POST", "/workspaces", {"name": name, "branch": "main", "at": b})
+        changed = self.save("different", b, {"a": self.blob(b"edited")})
+        failed = self.api("POST", "/submissions", self.submission("different", changed), expected=[409])
         self.assertEqual(failed["code"], "ambiguous_base")
         self.assertEqual(self.head(), dest)
+
+        synced = sync("identical", b, a)
+        published = self.submit("b", b)
+        for rev, parents in ((synced, [b, a]), (published, [a, b])):
+            details = self.api("GET", "/changesets/" + rev)
+            self.assertEqual(details["commit"]["parents"], parents)
+            self.assertEqual(details["changes"], {})
+            self.assertEqual(self.tree(rev), self.tree(a))
+        self.assertEqual(self.submit("b", b), published)
+        self.assertEqual(self.api("POST", "/rebuild")["id"], published)
 
     def test_nonoverlapping_text_edits(self):
         original = self.blob(b"one\ntwo\nthree\nfour\n")

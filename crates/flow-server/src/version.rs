@@ -195,14 +195,58 @@ pub async fn history(
         validate_path(p).map_err(Error::bad)?;
     }
     let mut db = app.pool.acquire().await?;
-    root(&mut db, &a.repo, &q.at).await?;
+    // An unfiltered first-parent prefix is already in descending sequence
+    // order. Stop at the requested limit. At an earlier merge the other
+    // side may interleave, in which case the full DAG query is required.
+    if q.path.is_none() {
+        let rows = sqlx::query(
+            "WITH RECURSIVE prefix(id,first_parent,second_parent,depth) AS (
+               SELECT id,first_parent,second_parent,1 FROM revisions WHERE repo=$1 AND id=$2
+               UNION ALL
+               SELECT v.id,v.first_parent,v.second_parent,w.depth+1
+               FROM prefix w CROSS JOIN LATERAL (
+                 SELECT id,first_parent,second_parent FROM revisions
+                 WHERE repo=$1 AND id=w.first_parent LIMIT 1
+               ) v WHERE w.second_parent IS NULL AND w.depth<$3
+             ) SELECT w.id,w.first_parent,w.second_parent,author,author_type,message,
+                 to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') stamp
+               FROM prefix w CROSS JOIN LATERAL (
+                 SELECT author,author_type,message,created_at FROM revisions
+                 WHERE repo=$1 AND id=w.id LIMIT 1
+               ) v ORDER BY w.depth",
+        )
+        .bind(&a.repo)
+        .bind(&q.at)
+        .bind(limit)
+        .fetch_all(&mut *db)
+        .await?;
+        let last = rows.last().ok_or_else(|| Error::missing("revision"))?;
+        if rows.len() == limit as usize || last.get::<Option<String>, _>("second_parent").is_none()
+        {
+            return Ok(Json(rows.iter().map(commit).collect()));
+        }
+    } else {
+        root(&mut db, &a.repo, &q.at).await?;
+    }
     // Include both sides of a merge. Keep large patch values out of the recursive work table.
-    let rows=sqlx::query("WITH RECURSIVE walk(id) AS (
-        VALUES ($2::text) UNION SELECT unnest(ARRAY[first_parent,second_parent]) FROM revisions r JOIN walk w ON r.id=w.id WHERE r.repo=$1
-    ) SELECT v.id,first_parent,second_parent,author,author_type,message,
-          to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') stamp
-      FROM walk w JOIN revisions v ON w.id=v.id WHERE v.repo=$1 AND ($3::text IS NULL OR patch ? $3) ORDER BY seq DESC LIMIT $4")
-        .bind(&a.repo).bind(q.at).bind(q.path).bind(limit).fetch_all(&mut *db).await?;
+    let rows = sqlx::query(
+        "WITH RECURSIVE walk(id) AS (
+           VALUES ($2::text) UNION SELECT unnest(ARRAY[first_parent,second_parent])
+           FROM walk w CROSS JOIN LATERAL (
+             SELECT first_parent,second_parent FROM revisions
+             WHERE repo=$1 AND id=w.id LIMIT 1
+           ) v
+         ) SELECT v.id,first_parent,second_parent,author,author_type,message,
+             to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') stamp
+           FROM walk w JOIN revisions v ON w.id=v.id
+           WHERE v.repo=$1 AND ($3::text IS NULL OR patch ? $3) ORDER BY seq DESC LIMIT $4",
+    )
+    .bind(&a.repo)
+    .bind(q.at)
+    .bind(q.path)
+    .bind(limit)
+    .fetch_all(&mut *db)
+    .await?;
     Ok(Json(rows.iter().map(commit).collect()))
 }
 pub async fn show(

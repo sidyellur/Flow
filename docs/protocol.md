@@ -105,7 +105,7 @@ Flow errors have `code`, `message`, `retryable`, and `conflicts`. A conflict ent
 | `key_reused` | Find the original request before deciding whether the new operation requires a new key. |
 | `stale_head` | Read current heads and reconcile changes before making a new request. |
 | `busy` | Retry the unchanged request with backoff. |
-| `ambiguous_base` | More than one merge base exists. Create a fresh workspace at the target and reapply the intended edits. |
+| `ambiguous_base` | The merge-base query found several maximal common ancestors. Identical trees can still sync or submit. For differing trees, reapply the intended edits in a fresh workspace at the target. |
 | `validation_failed` | Inspect the policy and correct the candidate. |
 | `conflict` | Examine the conflicting versions and resolve them explicitly. |
 
