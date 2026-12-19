@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use flow_local::{validate_hash, Store, Tree, SYMLINK};
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     env,
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -89,7 +90,7 @@ pub fn restore_workspace(store: &mut Store, name: &str) -> Result<String> {
 const KINDS: [&str; 3] = ["operations", "revisions", "blobs"];
 type Inventory = [Vec<String>; 3];
 
-fn audit(store: &Store) -> Result<(Report, Inventory)> {
+fn audit(store: &Store, checkout: Option<&Tree>) -> Result<(Report, Inventory)> {
     // Verify every physical block, including redundant copies left by a
     // crash. Avoid inflating the same blocks again in arbitrary hash order.
     store.verify_packs()?;
@@ -150,13 +151,32 @@ fn audit(store: &Store) -> Result<(Report, Inventory)> {
             );
         }
     }
+    // Reuse the verified, decompressed lengths from this pass. Count just
+    // the active tree, not other revisions or the archive's encoded lengths.
+    let mut sizes = HashMap::new();
+    if let Some(tree) = checkout {
+        for entry in tree.values() {
+            sizes.insert(entry.hash.as_str(), 0u64);
+        }
+    }
     for id in &blobs {
-        if store.is_packed(id)? {
+        let size = sizes.get_mut(id.as_str());
+        if size.is_none() && store.is_packed(id)? {
             continue;
         }
-        store
+        let bytes = store
             .blob(id)
             .with_context(|| format!("invalid blob {id}"))?;
+        if let Some(size) = size {
+            *size = bytes.len() as u64;
+        }
+    }
+    if let Some(tree) = checkout {
+        // Multiple files sharing one stored blob each need their own space.
+        check_recovery_space(
+            &store.root,
+            tree.values().map(|entry| sizes[entry.hash.as_str()]),
+        )?;
     }
     let report = Report {
         head: store.head().into(),
@@ -170,7 +190,7 @@ fn audit(store: &Store) -> Result<(Report, Inventory)> {
 }
 
 pub fn doctor(store: &Store) -> Result<Report> {
-    Ok(audit(store)?.0)
+    Ok(audit(store, None)?.0)
 }
 
 // Framing: magic, HEAD, then a section per KINDS entry. Each section starts
@@ -268,7 +288,7 @@ fn fresh(path: &Path) -> Result<()> {
 pub fn backup(store: &Store, destination: &Path) -> Result<Report> {
     let dir = parent(destination)?;
     fresh(destination)?;
-    let (report, inventory) = audit(store)?;
+    let (report, inventory) = audit(store, None)?;
     let mut temp = NamedTempFile::new_in(&dir)?;
     let mut out = ArchiveWriter {
         file: temp.as_file_mut(),
@@ -376,6 +396,54 @@ fn unpack(file: &mut File, stage: &Path) -> Result<()> {
     Ok(())
 }
 
+const DEFAULT_RECOVER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn check_recovery_space(root: &Path, lengths: impl Iterator<Item = u64>) -> Result<()> {
+    let limit = match env::var_os("FLOW_RECOVER_MAX_BYTES") {
+        None => DEFAULT_RECOVER_MAX_BYTES,
+        Some(value) => value
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .context("FLOW_RECOVER_MAX_BYTES must be an unsigned byte count")?,
+    };
+    // The archive metadata has already been unpacked on the destination
+    // filesystem. Estimate additional file blocks, rounding each file up.
+    #[cfg(target_os = "linux")]
+    let (block_size, available) = {
+        let stats = rustix::fs::statvfs(root).context("checking free space for recovery")?;
+        (stats.f_frsize.max(1), stats.f_bavail)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (block_size, available) = {
+        let _ = root;
+        (1, u64::MAX)
+    };
+    check_recovery_limits(lengths, limit, block_size, available)
+}
+
+fn check_recovery_limits(
+    lengths: impl Iterator<Item = u64>,
+    limit: u64,
+    block_size: u64,
+    available: u64,
+) -> Result<()> {
+    let mut bytes = 0u64;
+    let mut blocks = 0u64;
+    for len in lengths {
+        bytes = bytes.checked_add(len).context("recovered tree too large")?;
+        blocks += len.div_ceil(block_size);
+    }
+    ensure!(
+        bytes <= limit,
+        "recovered working tree needs {bytes} bytes, above the {limit} byte limit. For a trusted backup set FLOW_RECOVER_MAX_BYTES to at least {bytes} and retry."
+    );
+    ensure!(
+        blocks <= available,
+        "not enough free space for the recovered working tree. Free space or choose another destination."
+    );
+    Ok(())
+}
+
 pub fn recover(source: &Path, destination: &Path) -> Result<Report> {
     fresh(destination)?;
     let dir = parent(destination)?;
@@ -393,8 +461,8 @@ pub fn recover(source: &Path, destination: &Path) -> Result<Report> {
     let stage = staging.tempdir_in(&dir)?;
     unpack(&mut File::open(source)?, stage.path()).context("cannot read Flow backup")?;
     let store = Store::open(stage.path())?;
-    let report = doctor(&store)?;
     let active = store.revision(&store.state.workspaces[&store.state.active].head)?;
+    let (report, _) = audit(&store, Some(&active.tree))?;
     drop(store);
 
     // Claim a *new* directory, even on platforms where rename would silently
@@ -421,6 +489,27 @@ mod tests {
     use super::*;
     use flow_local::{Revision, Workspace};
     use tempfile::TempDir;
+
+    #[test]
+    fn recovery_checks_expanded_bytes_and_rounds_up_each_files_block_count() {
+        let check = |lengths: &[u64], available| {
+            check_recovery_limits(
+                lengths.iter().copied(),
+                DEFAULT_RECOVER_MAX_BYTES,
+                4096,
+                available,
+            )
+        };
+        assert!(check(&[128 * 1024 * 1024; 8], u64::MAX).is_ok());
+        let too_large = check(&[100 * 1024 * 1024; 20], u64::MAX).unwrap_err();
+        assert!(too_large.to_string().contains("FLOW_RECOVER_MAX_BYTES"));
+        assert!(check(&[4096, 1, 0], 2).is_ok());
+        assert!(check(&[1, 1], 1)
+            .unwrap_err()
+            .to_string()
+            .contains("free space"));
+        assert!(check(&[u64::MAX, 1], u64::MAX).is_err());
+    }
 
     #[test]
     fn verifies_index_and_all_chunks_of_a_large_snapshot() -> Result<()> {
