@@ -21,6 +21,8 @@ With `FLOW_SERVER` set, the suite starts a server on an ephemeral loopback port 
 
 For an existing **test** deployment, unset `FLOW_SERVER` and set `FLOW_URL`, `FLOW_TOKEN`, and `FLOW_BIN`. The restart check is skipped in this mode. With either setup the suite covers sparse CLI edits, local recovery, concurrent saves and integrations, idempotency, conflicts, repository boundaries, review and path policy, and index rebuilding. It exercises correctness on small workloads. Use the separate benchmarks for performance comparisons.
 
+`test_cross_mode.py` runs the same merge scenarios through a local project and a server checkout and requires matching decisions, conflict reports and resulting files.
+
 ## Repository round trip
 
 The full suite also runs the hybrid tests. Run one suite at a time with `python3 -m unittest discover -s tests -p test_hybrid.py -v` and the same disposable server settings.

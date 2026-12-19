@@ -1,6 +1,29 @@
 # Flow
 
-**Version control for humans and concurrent agents.** Use Flow as a single offline binary, or run a shared server for teams and agents. Both modes save revisions in isolated workspaces. You decide when to integrate them. Neither mode requires an AI service.
+**Version control built for people and AI agents working on the same code at the same time.**
+
+## Why Flow
+
+Git assumes a few people who each copy the whole repository and merge now and then. With dozens of agents working in parallel, that becomes a clone per agent and a constant cycle of fetch, rebase and retry. Flow builds the coordination into the tool:
+
+- **Save without stepping on anyone.** Each person or agent works in an isolated workspace. `flow save` records an immutable revision there and never moves the shared branch.
+- **Submit and let Flow merge.** `flow submit` integrates saved work against the latest state of the target branch, one submission at a time. Compatible edits combine. On a conflict nothing lands and both versions are kept.
+- **No checkout needed for agents.** On a shared server, an agent can read a few files and submit a change over HTTP without copying the repository.
+- **People stay in control.** Repositories have roles, optional review before integration, protected paths, and credentials that tell people and agents apart.
+
+```text
+                 ┌── workspace A ── save ── submit ──┐
+main @ r1 ──────┤                                   ├── main @ r3
+                 └── workspace B ── save ── submit ──┘
+```
+
+| | Local | Shared server |
+| --- | --- | --- |
+| **For** | One person, offline | Teams and many agents |
+| **Needs** | The `flow` binary | Flow server and PostgreSQL |
+| **History lives** | In `.flow/` inside the project | On the server |
+
+Flow is written in Rust and self-hosted. It uses its own storage and protocol, merges deterministically with no AI service, and can [import and export Git history](docs/git.md). It is experimental: keep your existing history and backups while you try it.
 
 [Hybrid teams](docs/hybrid.md) · [Agent credentials and activity](docs/coordination.md) · [Multi-user benchmarks](benchmarks/HYBRID.md) · [Local guide](docs/local.md) · [Filesystem monitoring](docs/monitor.md) · [Git import and export](docs/git.md) · [Backups](docs/recovery.md) · [Server setup](#server-setup) · [Agent API](docs/protocol.md) · [Local benchmarks](benchmarks/MONITOR.md) · [Server benchmarks](benchmarks/RESULTS.md)
 
