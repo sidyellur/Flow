@@ -97,9 +97,11 @@ pub struct Operation {
 }
 
 mod pack;
+mod transaction;
 
 pub struct Store {
     packs: pack::Packs,
+    pending: Mutex<Option<transaction::Batch>>,
     // At most one snapshot, verified under the current repository lock.
     // Used only to avoid decompressing identical chunks again on save.
     verified_chunks: Mutex<BTreeSet<String>>,
@@ -136,15 +138,19 @@ fn validate_name(path: &str) -> Result<()> {
         .with_context(|| format!("invalid path {path:?}"))
 }
 
-pub fn validate_tree(tree: &Tree) -> Result<()> {
+fn validate_entry(path: &str, entry: &Entry) -> Result<()> {
+    validate_name(path)?;
+    validate_hash(&entry.hash)?;
+    ensure!(
+        matches!(entry.mode, REGULAR | EXECUTABLE | SYMLINK),
+        "unsupported mode at {path}"
+    );
+    Ok(())
+}
+
+fn validate_structure(tree: &Tree) -> Result<()> {
     let mut previous = "";
-    for (path, entry) in tree {
-        validate_name(path)?;
-        validate_hash(&entry.hash)?;
-        ensure!(
-            matches!(entry.mode, REGULAR | EXECUTABLE | SYMLINK),
-            "unsupported mode at {path}"
-        );
+    for path in tree.keys() {
         for (index, _) in path.match_indices('/') {
             // A common directory prefix was checked on its first entry.
             if previous.starts_with(&path[..=index]) {
@@ -158,6 +164,13 @@ pub fn validate_tree(tree: &Tree) -> Result<()> {
         previous = path;
     }
     Ok(())
+}
+
+pub fn validate_tree(tree: &Tree) -> Result<()> {
+    for (path, entry) in tree {
+        validate_entry(path, entry)?;
+    }
+    validate_structure(tree)
 }
 
 fn validate_revision(revision: &Revision) -> Result<()> {
@@ -267,6 +280,7 @@ impl Store {
             meta,
             _lock: guard,
             packs: Default::default(),
+            pending: Default::default(),
             verified_chunks: Default::default(),
             head: String::new(),
             state: State {
@@ -314,6 +328,7 @@ impl Store {
             meta,
             _lock: guard,
             packs: Default::default(),
+            pending: Default::default(),
             verified_chunks: Default::default(),
             head: String::new(),
             state: State {
@@ -362,7 +377,11 @@ impl Store {
         let shard = root.join(&id[..2]);
         if create {
             match fs::create_dir(&shard) {
-                Ok(()) => sync(&root)?,
+                Ok(()) => {
+                    if self.pending.lock().unwrap().is_none() {
+                        sync(&root)?;
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(e) => return Err(e.into()),
             }
@@ -377,6 +396,7 @@ impl Store {
         let root = self.kind_dir(kind)?;
         let mut previous = None;
         let loose = self.unpacked_ids(kind, ids)?;
+        let pending = self.pending.lock().unwrap();
         for id in loose {
             validate_hash(id)?;
             let shard = &id[..2];
@@ -384,7 +404,10 @@ impl Store {
                 directory(&root.join(shard))?;
                 previous = Some(shard);
             }
-            regular(&root.join(shard).join(id))?;
+            let path = root.join(shard).join(id);
+            if !pending.as_ref().is_some_and(|batch| batch.contains(&path)) {
+                regular(&path)?;
+            }
         }
         Ok(())
     }
@@ -452,9 +475,18 @@ impl Store {
 
     fn read_loose(&self, kind: &str, id: &str, max: usize) -> Result<Vec<u8>> {
         let path = self.path(kind, id, false)?;
-        regular(&path)?;
+        let staged = match self.pending.lock().unwrap().as_ref() {
+            Some(batch) => batch.staged_reader(&path)?,
+            None => None,
+        };
+        let file = if let Some(file) = staged {
+            file
+        } else {
+            regular(&path)?;
+            File::open(path)?
+        };
         let mut bytes = Vec::new();
-        let mut decoder = zstd::stream::Decoder::new(File::open(path)?)?;
+        let mut decoder = zstd::stream::Decoder::new(file)?;
         decoder.window_log_max(27)?;
         decoder.take(max as u64 + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= max, "{kind} object exceeds size limit");
@@ -477,6 +509,9 @@ impl Store {
         let path = self.path(kind, &id, true)?;
         if path.try_exists()? {
             self.read_object(kind, &id)?;
+            if let Some(batch) = self.pending.lock().unwrap().as_mut() {
+                batch.push(kind, path, None)?;
+            }
             return Ok(id);
         }
         // Stage outside the shard. A terminated write never leaves a partial
@@ -487,6 +522,10 @@ impl Store {
             file.write_all(&zstd::bulk::compress(bytes, 3)?)?;
         } else {
             zstd::stream::copy_encode(bytes, file.as_file_mut(), 3)?;
+        }
+        if let Some(batch) = self.pending.lock().unwrap().as_mut() {
+            batch.push(kind, path, Some(file))?;
+            return Ok(id);
         }
         file.as_file().sync_all()?;
         match file.persist_noclobber(&path) {
@@ -517,9 +556,25 @@ impl Store {
     }
 
     pub fn put_revision(&self, rev: &Revision) -> Result<String> {
-        validate_revision(rev)?;
-        self.check_links("revisions", rev.parents.iter())?;
-        self.check_links("blobs", rev.tree.values().map(|e| &e.hash).chain(&rev.git))?;
+        let links = || {
+            self.check_links("revisions", rev.parents.iter())?;
+            self.check_links("blobs", rev.tree.values().map(|e| &e.hash).chain(&rev.git))
+        };
+        // Checking a path's spelling and checking its object's presence
+        // are independent. Complete both checks before storing new metadata.
+        if rev.tree.len() >= 2048 {
+            std::thread::scope(|scope| -> Result<()> {
+                let worker =
+                    std::thread::Builder::new().spawn_scoped(scope, || validate_revision(rev))?;
+                links()?;
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("revision check failed"))?
+            })?;
+        } else {
+            validate_revision(rev)?;
+            links()?;
+        }
         let header = Header {
             format: FORMAT,
             parents: rev.parents.clone(),
@@ -603,6 +658,9 @@ impl Store {
                     (1..=CHUNK_ENTRIES).contains(&chunk.len()),
                     "invalid snapshot chunk"
                 );
+                for (path, entry) in &chunk {
+                    validate_entry(path, entry)?;
+                }
                 entries.extend(chunk);
             }
             Ok(entries)
@@ -633,7 +691,9 @@ impl Store {
             "duplicate or out-of-order snapshot path"
         );
         let tree = entries.into_iter().collect();
-        validate_tree(&tree)?;
+        // Entry validation is parallel, but a file and a descendant can
+        // appear in different chunks. Check their relationship globally.
+        validate_structure(&tree)?;
         *self.verified_chunks.lock().unwrap() = ids.into_iter().collect();
         Ok(tree)
     }
@@ -687,6 +747,14 @@ impl Store {
     }
 
     pub fn persist(&mut self, message: &str) -> Result<()> {
+        ensure!(
+            self.pending.get_mut().unwrap().is_none(),
+            "another save is in progress"
+        );
+        self.publish(message)
+    }
+
+    fn publish(&mut self, message: &str) -> Result<()> {
         directory(&self.meta)?;
         if self.head.is_empty() {
             ensure!(
@@ -725,7 +793,11 @@ impl Store {
         }
         let mut temp = NamedTempFile::new_in(&self.meta)?;
         writeln!(temp, "{id}")?;
-        temp.as_file().sync_all()?;
+        if let Some(batch) = self.pending.get_mut().unwrap().as_mut() {
+            batch.flush(Some(temp.as_file()))?;
+        } else {
+            temp.as_file().sync_all()?;
+        }
         temp.persist(path)?;
         sync(&self.meta)?;
         self.head = id;
@@ -907,6 +979,18 @@ mod tests {
         assert_eq!(db.read_tree(Snapshot::Index(index.clone()))?, tree);
         let mut ids: Vec<String> = serde_json::from_slice(&db.blob(&index)?)?;
         assert!(ids.len() >= 9);
+        // Even globally ordered chunks must reject a file masking a child
+        // in another worker, or an invalid entry in any one chunk.
+        let mut invalid = ids.clone();
+        for (name, mode) in [("src", REGULAR), ("../escape", REGULAR), ("first", 0)] {
+            let item = Entry {
+                mode,
+                hash: entry.hash.clone(),
+            };
+            invalid[0] = db.put_blob(&serde_json::to_vec(&[(name, item)])?)?;
+            let malformed = db.put_blob(&serde_json::to_vec(&invalid)?)?;
+            assert!(db.read_tree(Snapshot::Index(malformed)).is_err());
+        }
         // Misorder entire groups to check the boundary between workers.
         let width = ids.len().div_ceil(4);
         ids.rotate_left(width);

@@ -528,6 +528,10 @@ impl Store {
     /// Stage every kind before publishing any replacements, then make them
     /// all durable before pruning old copies. No references change.
     pub fn pack_all(&self) -> Result<[usize; 3]> {
+        ensure!(
+            self.pending.lock().unwrap().is_none(),
+            "cannot compact during a save"
+        );
         let _writer = self.packs.writer.lock().unwrap();
         let mut counts = [0; 3];
         let mut staged = vec![];
