@@ -176,6 +176,7 @@ impl Local {
         }
         tree::checkout(
             &self.root,
+            &self.state.workspace.paths,
             paths,
             &self.state.files,
             &manifest,

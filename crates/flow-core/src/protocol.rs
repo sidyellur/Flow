@@ -12,6 +12,17 @@ pub struct ErrorResponse {
     pub conflicts: Vec<Conflict>,
 }
 
+impl ErrorResponse {
+    pub fn ambiguous_base() -> Self {
+        Self {
+            code: "ambiguous_base".into(),
+            message: "Multiple merge bases. Identical trees can sync or submit directly. For differing trees, reapply the intended changes in a fresh workspace.".into(),
+            retryable: false,
+            conflicts: vec![],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct Conflict {
     pub path: String,

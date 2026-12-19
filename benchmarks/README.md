@@ -1,6 +1,8 @@
 # Comparing Flow and Git
 
-See [measured results](RESULTS.md) for one run. These scripts measure the cost of many independent assignments sharing a starting revision. The workloads deliberately exercise small, sparse edits and a single integration target. They do not measure compilation, tests, model inference, bulk checkouts, remote hosting, or offline use.
+For a single developer with a full working copy, see [filesystem monitoring](MONITOR.md) for everyday edits and [the earlier local comparison](OFFLINE.md) for automatic packing, separate manual maintenance and disk usage. Local tests require no server or credentials.
+
+The [server results](RESULTS.md) and instructions below cover many independent assignments sharing a starting revision. These workloads exercise small, sparse edits and a single integration target. They exclude compilation, tests, model inference, bulk checkouts and remote hosting.
 
 ## One developer at a terminal
 
@@ -50,6 +52,13 @@ done
 ```
 
 The optional `git-bare` variant measures Git with no checkout. It creates one ref per agent using `git update-ref`, reads the assigned file with `git show`, and streams each changed path via a separate `git fast-import` invocation. It uses the same publication loop and checks as the worktree driver. It helps distinguish working-copy costs from the cost of individual Git commands.
+
+To see how server submission and limited history reads scale with a longer branch, run the [history-depth benchmark](HISTORY.md). It uses one workspace and repeatedly publishes a one-file edit.
+
+```sh
+mkdir -p results
+python3 benchmarks/history.py --depths 100 1000 2000 --window 100 --limit 20 --out results/history.json
+```
 
 For capacity probes on Flow alone, run this command.
 

@@ -1,4 +1,4 @@
-"""Exercise failed and interrupted local saves in disposable Linux checkouts."""
+"""Exercise failed local saves and compaction in disposable Linux checkouts."""
 
 import json
 import os
@@ -7,7 +7,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 
@@ -22,6 +21,16 @@ def limit_file_size():
 
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_FSIZE, (512, 512))
+
+
+def interrupt_pack_write():
+    # The kernel terminates this child during its write. Unlike a timed kill
+    # after polling for a file, this cannot race a fast save or publication.
+    import resource
+
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux write errors and signals")
@@ -56,8 +65,8 @@ class InterruptedSave(unittest.TestCase):
         self.files[name] = content
         (self.root / name).write_bytes(content)
 
-    def verify_and_retry(self, *, may_have_published=False):
-        # New processes must acquire the lock promptly even after SIGKILL.
+    def verify_and_retry(self):
+        # New processes must acquire the lock promptly even after termination.
         state = self.data("status")
         report = self.data("doctor")
         self.assertEqual(self.flow("show", self.first, "tracked"), b"original")
@@ -65,17 +74,11 @@ class InterruptedSave(unittest.TestCase):
         for name, content in self.files.items():
             self.assertEqual((self.root / name).read_bytes(), content, name)
 
-        saved = state["workspace"]["head"]
-        if saved == self.first:
-            self.assertEqual(report["head"], self.before["head"])
-            self.assertEqual(self.data("history"), self.history)
-            self.assertEqual({c["path"] for c in state["local_changes"]}, set(self.files))
-            saved = self.data("save", "retry")["id"]
-        else:
-            # The process can complete publication between observation and
-            # signal delivery. In this case the entire save must be visible.
-            self.assertTrue(may_have_published)
-            self.assertNotEqual(report["head"], self.before["head"])
+        self.assertEqual(state["workspace"]["head"], self.first)
+        self.assertEqual(report["head"], self.before["head"])
+        self.assertEqual(self.data("history"), self.history)
+        self.assertEqual({c["path"] for c in state["local_changes"]}, set(self.files))
+        saved = self.data("save", "retry")["id"]
 
         self.assertEqual(self.data("status")["local_changes"], [])
         history = self.data("history")
@@ -116,20 +119,40 @@ class InterruptedSave(unittest.TestCase):
         self.edit("tracked", b"replacement")
         for i in range(768):
             self.edit(f"new-{i}", f"content {i}\n".encode())
-        blobs = self.root / ".flow" / "blobs"
-        existing = set(blobs.glob("*/*"))
-        process = subprocess.Popen([BIN, "save", "interrupted"], **self.options)
-        try:
-            deadline = time.monotonic() + 10
-            while not any(p not in existing for p in blobs.glob("*/*")):
-                self.assertIsNone(process.poll(), "save exited before publishing any blobs")
-                self.assertLess(time.monotonic(), deadline, "no new blobs within 10s")
-                time.sleep(0.001)
-        finally:
-            process.kill()
-            stdout, stderr = process.communicate(timeout=10)
-        self.assertEqual(process.returncode, -signal.SIGKILL, (stdout, stderr))
-        self.verify_and_retry(may_have_published=True)
+        result = subprocess.run(
+            [BIN, "save", "interrupted"], preexec_fn=interrupt_pack_write,
+            timeout=15, **self.options,
+        )
+        self.assertEqual(result.returncode, -signal.SIGXFSZ, result.stderr)
+        self.assertEqual([p.stat().st_size for p in (self.root / ".flow").glob(".pack-*")], [4096])
+        self.verify_and_retry()
+
+    def test_interrupted_pack_preserves_loose_data_and_allows_retry(self):
+        content = os.urandom(32768)
+        self.edit("tracked", content)
+        self.flow("save", "loose data")
+        meta = self.root / ".flow"
+        loose = {p: p.read_bytes() for p in (meta / "blobs").glob("*/*")}
+        before = self.data("doctor")
+        for limit in (limit_file_size, interrupt_pack_write):
+            with self.subTest(limit=limit.__name__):
+                result = subprocess.run(
+                    [BIN, "pack"], preexec_fn=limit, timeout=15, **self.options,
+                )
+                if limit == limit_file_size:
+                    self.assertGreater(result.returncode, 0, result.stderr)
+                    self.assertIn(b"File too large", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, -signal.SIGXFSZ, result.stderr)
+                self.assertEqual(self.data("doctor"), before)
+                self.assertFalse(list((meta / "packs").glob("*.pack")))
+                self.assertEqual({p: p.read_bytes() for p in (meta / "blobs").glob("*/*")}, loose)
+                self.assertEqual(self.flow("show", "HEAD", "tracked"), content)
+        self.flow("pack")
+        self.assertFalse(list((meta / "blobs").glob("*/*")))
+        self.assertEqual(self.data("doctor"), before)
+        self.assertEqual(self.flow("show", self.first, "tracked"), b"original")
+        self.assertEqual(self.flow("show", "HEAD", "tracked"), content)
 
 
 if __name__ == "__main__":

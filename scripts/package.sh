@@ -8,19 +8,22 @@ if [ "$(uname -sm)" != 'Linux x86_64' ]; then
     echo 'Build on Linux x86-64.' >&2
     exit 1
 fi
-name=flow-0.2.0-linux-x86_64
+name=flow-0.4.1-linux-x86_64
 if [ -e "$out/$name.tar.gz" ] || [ -e "$out/$name.tar.gz.sha256" ]; then
     echo 'Use an empty output directory.' >&2
     exit 1
 fi
-cargo build --locked --release --bin flow --bin flow-server
+# Keep the offline CLI's dependency features identical to the benchmark
+# build, independent of the server's enabled features.
+cargo build --locked --release -p flow-server
+cargo build --locked --release -p flow-cli
 stage=$(mktemp -d "${TMPDIR:-/tmp}/flow-pack.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 package="$stage/$name"
 mkdir -p "$package"/bin "$package"/examples "$package"/scripts "$package"/benchmarks
 install -m 755 "${CARGO_TARGET_DIR:-target}"/release/flow "${CARGO_TARGET_DIR:-target}"/release/flow-server "$package/bin/"
 cp LICENSE README.md compose.yaml "$package/"
-cp --parents Cargo.toml Cargo.lock migrations/*.sql crates/*/Cargo.toml crates/*/src/*.rs tests/*.md tests/*.py "$package/"
+cp --parents Cargo.toml Cargo.lock migrations/*.sql crates/*/Cargo.toml crates/*/src/*.rs crates/flow-cli/src/monitor/*.rs tests/*.md tests/*.py "$package/"
 cp Dockerfile "$package/Dockerfile.source"
 cp scripts/INSTALL.md.in "$package/INSTALL.md"
 cp scripts/backup.sh scripts/restore.sh scripts/setup.sh scripts/smoke.py "$package/scripts/"

@@ -10,13 +10,15 @@ A checkout uses a local command lock. Keep one writer per working directory. The
 
 1. Validate the actor and retry key, lock the source workspace, and compare its head with the expected revision.
 2. Hold a shared lock on the active policy. Queue integrations on the destination branch row using PostgreSQL row locking. Check an optional pinned target after acquiring the lock. Branch reads, independent saves and submissions to unrelated branches can continue.
-3. Find a common ancestor across both parents. A unique maximal common ancestor defines the base. Reject ambiguous criss-cross cases. An already integrated source needs no new revision. A direct descendant can fast-forward unless a separate review candidate is required.
+3. Check whether either head descends from the other. The server checks up to 32 recent first-parent steps from each head, inspecting both parent IDs at each step. If that search is inconclusive it traverses the full graph to find maximal common ancestors. An already integrated source needs no new revision. A descendant can fast-forward unless a separate review candidate is required.
 4. Compare immutable directory trees by hash. When the target has not changed any of the affected top-level entries, reuse the incoming subtrees directly. Otherwise inspect only paths on the destination that can collide, including ancestors and descendants. Preserve all unrelated edits. Merge compatible text changes. Return structured conflicts for incompatible input without advancing the target.
 5. Evaluate the exact resulting change against blocked path rules. Validation here covers declared policies and structural checks. It cannot establish that the program is correct. The server runs no project scripts.
 6. For immediate integration, compare and swap the branch head and commit the receipt in the same transaction. A queued, unpinned submission sees the latest committed target upon acquiring the row. This avoids a client fetch/rebase loop. If pinned, a mismatch fails with `stale_head`.
 7. With review enabled, persist the immutable candidate, requester and exact target head. Release the locks before waiting for a reviewer. An administrator approves a specific candidate. Approval rechecks current policy and atomically checks the recorded target. A stale candidate must be resubmitted with a fresh key. Replaying a successful approval never rewinds later history.
 
 A merge revision records the destination first and the incoming head second. Sync uses the same merge rules with the workspace as destination. A successful submission leaves the workspace pointing to its own saved revision. Use `flow sync` to incorporate the branch result.
+
+If two workspaces merge the same revisions in opposite orders, their new heads can have several equally valid merge bases. When the complete trees are identical, sync and submit join the two histories with a two-parent revision and no file changes. When the trees differ, Flow returns `ambiguous_base` and leaves both heads intact.
 
 ## Failure and contention
 

@@ -1,4 +1,4 @@
-# Flow 0.2.0 for Linux x86-64
+# Flow 0.4.1 for Linux x86-64
 
 Run this build on Linux x86-64 with glibc 2.34 or newer and libgcc. Keep your existing version history and backups during evaluation. You do not need Rust or Git to use the included binaries.
 
@@ -18,6 +18,10 @@ flow doctor
 ```
 
 To keep using this binary in future shells, add its absolute `bin` directory to your path. Read [local projects](docs/local.md), [Git exchange](docs/git.md), and [local recovery](docs/recovery.md). Only import and export require Git. Preserve your original repositories during evaluation.
+
+## Optional Linux monitoring
+
+In a local checkout, run `flow monitor start` once. Use `flow monitor status` to inspect the worker and `flow monitor stop` to stop it. For memory-mapped or external writes, set `FLOW_NO_MONITOR=1` for full reads. See the [monitor guide](docs/monitor.md) before enabling it.
 
 ## Optional shared server
 

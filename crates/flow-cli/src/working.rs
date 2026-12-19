@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs::{self, File},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     str,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
@@ -145,7 +145,24 @@ fn limited_file(file: &Path, size: u64) -> Result<impl Read> {
         "{} exceeds 128 MiB. Move it or ignore it if untracked.",
         file.display()
     );
-    Ok(File::open(file)?.take(MAX_BLOB_BYTES as u64 + 1))
+    // Enumeration and open are separate operations. A leaf replaced with a
+    // symlink or FIFO in between must neither redirect nor block the reader.
+    #[cfg(target_os = "linux")]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags =
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let handle = File::from(open(file, flags, Mode::empty())?);
+        ensure!(
+            handle.metadata()?.is_file(),
+            "expected a regular file at {}",
+            file.display()
+        );
+        handle
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = File::open(file)?;
+    Ok(file.take(MAX_BLOB_BYTES as u64 + 1))
 }
 
 fn content(file: &Path, path: &str, kind: u32, size: u64) -> Result<Vec<u8>> {
@@ -162,9 +179,9 @@ fn content(file: &Path, path: &str, kind: u32, size: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Read for a diff. A previous directory could have become a symlink since
-/// the caller scanned the checkout, so validate every parent again.
-pub fn read(root: &Path, path: &str) -> Result<Vec<u8>> {
+// A parent directory may have changed during enumeration. Do not follow
+// a replacement symlink when opening a cache miss or producing a diff.
+pub(super) fn checked_path(root: &Path, path: &str) -> Result<PathBuf> {
     valid(path)?;
     let mut file = root.to_path_buf();
     let mut parts = path.split('/').peekable();
@@ -177,19 +194,34 @@ pub fn read(root: &Path, path: &str) -> Result<Vec<u8>> {
             );
         }
     }
+    Ok(file)
+}
+
+fn locate(root: &Path, path: &str) -> Result<(PathBuf, fs::Metadata)> {
+    let file = checked_path(root, path)?;
     let metadata = fs::symlink_metadata(&file)?;
+    Ok((file, metadata))
+}
+
+pub fn read(root: &Path, path: &str) -> Result<Vec<u8>> {
+    let (file, metadata) = locate(root, path)?;
     content(&file, path, mode(&metadata, path)?, metadata.len())
 }
 
-fn ignore_rules(root: &Path) -> Result<HashSet<String>> {
+pub(super) fn read_ignore(root: &Path) -> Result<Option<Vec<u8>>> {
     let file = root.join(".flowignore");
     ensure!(!file.is_symlink(), ".flowignore must be a regular file");
+    file.try_exists()?
+        .then(|| read(root, ".flowignore"))
+        .transpose()
+}
+
+pub(super) fn ignore_rules(bytes: Option<&[u8]>) -> Result<HashSet<String>> {
     let mut rules = HashSet::new();
-    if !file.try_exists()? {
-        return Ok(rules);
-    }
-    let bytes = read(root, ".flowignore")?;
-    for line in str::from_utf8(&bytes)?.lines().map(str::trim) {
+    for line in str::from_utf8(bytes.unwrap_or_default())?
+        .lines()
+        .map(str::trim)
+    {
         let rule = line.strip_suffix('/').unwrap_or(line);
         if rule.is_empty() || rule.starts_with('#') || rule == ".git" {
             continue;
@@ -200,7 +232,14 @@ fn ignore_rules(root: &Path) -> Result<HashSet<String>> {
     Ok(rules)
 }
 
-fn tracked_below(path: &str, tracked: &Tree) -> bool {
+pub(super) fn ignored(path: &str, name: &str, rules: &HashSet<String>) -> bool {
+    path != ".flowignore"
+        && (name == ".env"
+            || (name.starts_with(".env.") && name != ".env.example")
+            || rules.contains(path))
+}
+
+pub(super) fn tracked_below(path: &str, tracked: &Tree) -> bool {
     let prefix = format!("{path}/");
     tracked
         .range(prefix.clone()..)
@@ -210,7 +249,7 @@ fn tracked_below(path: &str, tracked: &Tree) -> bool {
 
 // Bound pending memory and defer only *new* objects. Most incremental
 // saves do not pay for worker startup. A single large blob stays serial.
-const BATCH_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const BATCH_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Default)]
 struct Batch {
     blobs: Vec<(String, Vec<u8>)>,
@@ -219,7 +258,7 @@ struct Batch {
 
 impl Batch {
     fn push(&mut self, store: &Store, id: &str, bytes: Vec<u8>) -> Result<()> {
-        if self.bytes + bytes.len() > BATCH_BYTES || self.blobs.len() >= 512 {
+        if self.bytes + bytes.len() > BATCH_BYTES || self.blobs.len() >= 16_384 {
             self.flush(store)?;
         }
         if bytes.len() > BATCH_BYTES {
@@ -232,6 +271,13 @@ impl Batch {
     }
 
     fn flush(&mut self, store: &Store) -> Result<()> {
+        // A bulk save writes new data directly into a verified pack. Keep
+        // small edits loose to avoid rewriting earlier frames on every save.
+        if self.blobs.len() >= 256 {
+            store.put_blobs(self.blobs.drain(..).map(Ok))?;
+            self.bytes = 0;
+            return Ok(());
+        }
         let next = AtomicUsize::new(0);
         let write = || -> Result<()> {
             while let Some((id, bytes)) = self.blobs.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -256,9 +302,9 @@ impl Batch {
     }
 }
 
-// Disposable Linux read-only hint. Each 32-byte record binds a verified clean
-// file to its path, expected content ID and stat fields. No snapshot entries
-// come from this file. A final BLAKE3 checksum covers all records.
+// Disposable Linux index for status, diff and save. Each 32-byte record binds
+// a verified clean file to its path, expected content ID and stat fields. No
+// snapshot entries come from this file. A BLAKE3 checksum covers all records.
 #[cfg(target_os = "linux")]
 mod hints {
     use super::*;
@@ -273,15 +319,26 @@ mod hints {
         dev: u64,
         cutoff: Stamp,
         prior: HashSet<Key>,
-        next: Vec<u8>,
-        changed: bool,
+    }
+
+    pub fn fields(meta: &fs::Metadata) -> [u64; 8] {
+        [
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            u64::from(meta.mode()),
+            meta.mtime() as u64,
+            meta.mtime_nsec() as u64,
+            meta.ctime() as u64,
+            meta.ctime_nsec() as u64,
+        ]
     }
 
     fn load(path: &Path, len: u64, limit: usize) -> Option<HashSet<Key>> {
         if len < 32 || !len.is_multiple_of(32) || len > limit as u64 {
             return None;
         }
-        let mut bytes = Vec::with_capacity(len as usize);
+        let mut bytes = Vec::with_capacity(len as usize + 1);
         File::open(path)
             .ok()?
             .take(len + 1)
@@ -298,9 +355,12 @@ mod hints {
     }
 
     impl Cache {
-        pub fn open(root: &Path, count: usize) -> Option<Self> {
-            // Keep memory and input size bounded, and skip tiny snapshots.
-            if !(32..=524288).contains(&count) {
+        pub fn open(root: &Path, count: usize, save: bool) -> Option<Self> {
+            // Bound input and memory use independently of cache file contents.
+            if std::env::var_os("FLOW_NO_MONITOR").is_some()
+                || count > 524288
+                || (count == 0 && !save)
+            {
                 return None;
             }
             let dir = root.join(".flow");
@@ -310,190 +370,214 @@ mod hints {
                 return None;
             }
             let prior = match fs::symlink_metadata(&path) {
-                Ok(m) if m.is_file() => load(&path, m.len(), 32 * (count + 1)).unwrap_or_default(),
+                Ok(m) if m.is_file() => {
+                    load(&path, m.len(), 32 * (count.clamp(64, 524288) + 1)).unwrap_or_default()
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
                 _ => return None,
             };
-            // HEAD was atomically replaced on the same filesystem after a
-            // save. Its ctime is a known observed clock tick. Never trust the
-            // same tick or newer files. For files restored after HEAD, allow
-            // a conservative two-second margin before their first cache fill.
+            // A fresh local timestamp on save lets the next command reuse
+            // files created after HEAD. Never cache or reuse a file from the
+            // same filesystem clock tick. For inspection, use HEAD's ctime
+            // or a conservative two-second margin for more recent restores.
+            let marker = if save {
+                tempfile::tempfile_in(&dir).and_then(|f| f.metadata()).ok()
+            } else {
+                None
+            };
+            let clock = marker.as_ref().unwrap_or(&head);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
             let now = (now.as_secs() as i64, now.subsec_nanos() as i64);
-            let stamp = (head.ctime(), head.ctime_nsec());
-            if stamp > now {
+            let stamp = (clock.ctime(), clock.ctime_nsec());
+            if stamp > now || clock.dev() != head.dev() {
                 return None;
             }
             Some(Self {
                 dev: head.dev(),
                 cutoff: stamp.max((now.0 - 2, now.1)),
                 prior,
-                next: Vec::with_capacity(32 * count),
-                changed: false,
             })
+        }
+
+        pub fn warm(&self) -> bool {
+            !self.prior.is_empty()
         }
 
         pub fn probe<'a>(
             &self,
             path: &str,
             meta: &fs::Metadata,
-            mode: u32,
             tracked: &'a Tree,
         ) -> Option<(&'a Entry, Key)> {
+            let expected = tracked.get(path)?;
+            if expected.mode != mode(meta, path).ok()? {
+                return None;
+            }
+            let key = self.key(path, meta, &expected.hash)?;
+            self.prior.contains(&key).then_some((expected, key))
+        }
+
+        pub fn key(&self, path: &str, meta: &fs::Metadata, id: &str) -> Option<Key> {
             if !meta.is_file()
                 || meta.dev() != self.dev
+                || meta.size() > MAX_BLOB_BYTES as u64
                 || (meta.ctime(), meta.ctime_nsec()) >= self.cutoff
                 || (meta.mtime(), meta.mtime_nsec()) >= self.cutoff
             {
                 return None;
             }
-            let expected = tracked.get(path)?;
-            if expected.mode != mode {
-                return None;
-            }
             let mut hash = blake3::Hasher::new();
-            for n in [
-                meta.dev(),
-                meta.ino(),
-                meta.size(),
-                u64::from(meta.mode()),
-                meta.mtime() as u64,
-                meta.mtime_nsec() as u64,
-                meta.ctime() as u64,
-                meta.ctime_nsec() as u64,
-            ] {
-                hash.update(&n.to_le_bytes());
-            }
-            hash.update(expected.hash.as_bytes())
+            let stat = fields(meta).map(u64::to_le_bytes);
+            hash.update(stat.as_flattened())
+                .update(id.as_bytes())
                 .update(path.as_bytes());
-            Some((expected, *hash.finalize().as_bytes()))
+            Some(*hash.finalize().as_bytes())
         }
 
-        pub fn hit(&mut self, key: &Key) -> bool {
-            if !self.prior.contains(key) {
-                return false;
-            }
-            self.next.extend_from_slice(key);
-            true
-        }
-
-        pub fn remember(&mut self, key: &Key) {
-            self.next.extend_from_slice(key);
-            self.changed = true;
-        }
-
-        pub fn finish(self, root: &Path) -> Result<()> {
-            if self.changed {
-                let dir = root.join(".flow");
-                let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-                tmp.write_all(&self.next)?;
-                tmp.write_all(blake3::hash(&self.next).as_bytes())?;
-                tmp.persist(dir.join(NAME))?;
-            }
+        pub fn finish(&self, store: &Store, keys: &[u8]) -> Result<()> {
+            let dir = store.root.join(".flow");
+            let mut tmp = store.temporary()?;
+            tmp.write_all(keys)?;
+            tmp.write_all(blake3::hash(keys).as_bytes())?;
+            tmp.persist(dir.join(NAME))?;
             Ok(())
         }
     }
 }
 
-struct Scan<'a> {
-    store: &'a Store,
+struct Walk<'a> {
     tracked: &'a Tree,
     rules: HashSet<String>,
-    // None means a read-only scan. A repeated digest needs only one write.
-    known: Option<HashSet<String>>,
-    pending: Batch,
-    files: Tree,
-    links: Links,
     #[cfg(target_os = "linux")]
     cache: Option<hints::Cache>,
 }
 
-impl Scan<'_> {
-    fn visit(&mut self, dir: &Path, prefix: &str, ignored_parent: bool) -> Result<()> {
-        for item in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-            let item = item?;
-            let name = item
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow!("non-UTF-8 filename"))?;
-            if (prefix.is_empty() && name == ".flow") || name.eq_ignore_ascii_case(".git") {
-                continue;
-            }
-            let path = format!("{prefix}{name}");
-            let ignored = path != ".flowignore"
-                && (ignored_parent
-                    || name == ".env"
-                    || (name.starts_with(".env.") && name != ".env.example")
-                    || self.rules.contains(&path));
-            if ignored && !self.tracked.contains_key(&path) && !tracked_below(&path, self.tracked) {
-                continue;
+// Workers only probe metadata. A single consumer reads misses and submits
+// bounded object batches, so parallelism never multiplies large-file memory.
+#[derive(Default)]
+struct Inventory {
+    files: Vec<(String, Entry)>,
+    pending: Vec<String>,
+    #[cfg(target_os = "linux")]
+    keys: Vec<[u8; 32]>,
+}
+
+impl Inventory {
+    fn with_capacity(entries: usize) -> Self {
+        Self {
+            files: Vec::with_capacity(entries),
+            pending: Vec::new(),
+            #[cfg(target_os = "linux")]
+            keys: Vec::with_capacity(entries),
+        }
+    }
+}
+
+impl Walk<'_> {
+    fn visit(
+        &self,
+        item: &fs::DirEntry,
+        prefix: &str,
+        ignored_parent: bool,
+        out: &mut Inventory,
+    ) -> Result<()> {
+        let name = item.file_name();
+        let name = name.to_str().context("non-UTF-8 filename")?;
+        if (prefix.is_empty() && name == ".flow") || name.eq_ignore_ascii_case(".git") {
+            return Ok(());
+        }
+        let mut path = String::with_capacity(prefix.len() + name.len() + 1);
+        path.push_str(prefix);
+        path.push_str(name);
+        let ignored = ignored_parent || ignored(&path, name, &self.rules);
+        if item.file_type()?.is_dir() {
+            if ignored && !tracked_below(&path, self.tracked) {
+                return Ok(());
             }
             valid(&path)?;
-            let file = item.path();
-            let metadata = item.metadata()?;
-            if metadata.is_dir() {
-                self.visit(&file, &format!("{path}/"), ignored)?;
-                continue;
+            // The cached d_type may be stale after scheduling a subtree.
+            ensure!(
+                item.metadata()?.is_dir(),
+                "{path} changed during directory scan"
+            );
+            path.push('/');
+            for child in fs::read_dir(item.path()).with_context(|| format!("reading {path}"))? {
+                self.visit(&child?, &path, ignored, out)?;
             }
-            // A tracked descendant warrants walking an ignored directory,
-            // but never opts a new file replacing that directory into a save.
-            if ignored && !self.tracked.contains_key(&path) {
-                continue;
-            }
-            let mode = mode(&metadata, &path)?;
-            #[cfg(target_os = "linux")]
-            let mut candidate = None;
-            #[cfg(target_os = "linux")]
-            if let Some(cache) = &mut self.cache {
-                if let Some((expected, key)) = cache.probe(&path, &metadata, mode, self.tracked) {
-                    if cache.hit(&key) {
-                        self.files.insert(path, expected.clone());
-                        continue;
-                    }
-                    candidate = Some((cache, expected, key));
-                }
-            }
-            let hash = if self.known.is_some() || mode == SYMLINK || metadata.len() <= 65536 {
-                let bytes = content(&file, &path, mode, metadata.len())?;
-                if mode == SYMLINK {
-                    self.links
-                        .insert(path.clone(), String::from_utf8(bytes.clone())?);
-                }
-                let hash = blake3::hash(&bytes).to_hex().to_string();
-                if let Some(known) = &mut self.known {
-                    if known.insert(hash.clone()) {
-                        self.pending.push(self.store, &hash, bytes)?;
-                    }
-                }
-                hash
-            } else {
-                let mut hasher = blake3::Hasher::new();
-                hasher.update_reader(limited_file(&file, metadata.len())?)?;
-                ensure!(
-                    hasher.count() <= MAX_BLOB_BYTES as u64,
-                    "{path} exceeds 128 MiB"
-                );
-                hasher.finalize().to_hex().to_string()
-            };
-            #[cfg(target_os = "linux")]
-            if let Some((cache, expected, key)) = candidate {
-                if expected.hash == hash {
-                    cache.remember(&key);
-                }
-            }
-            self.files.insert(path, Entry { mode, hash });
+            return Ok(());
         }
+        // A tracked descendant warrants walking an ignored directory, but
+        // never opts a file replacing that directory into a save.
+        if ignored && !self.tracked.contains_key(&path) {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(cache) = self.cache.as_ref().filter(|c| c.warm()) {
+            if let Some((entry, key)) = cache.probe(&path, &item.metadata()?, self.tracked) {
+                // This path has already passed validation in the saved tree.
+                out.files.push((path, entry.clone()));
+                out.keys.push(key);
+                return Ok(());
+            }
+        }
+        out.pending.push(path);
         Ok(())
+    }
+
+    fn inventory(&self, root: &Path) -> Result<Inventory> {
+        // Bound initial allocations even for very large or mostly deleted trees.
+        let entries = self.tracked.len().min(65_536);
+        let items = fs::read_dir(root)?;
+        if entries < 512 {
+            let mut out = Inventory::with_capacity(entries);
+            for item in items {
+                self.visit(&item?, "", false, &mut out)?;
+            }
+            return Ok(out);
+        }
+
+        // Dispatch independent top-level subtrees. The order of enumeration
+        // does not affect snapshots, which are sorted by path at the end.
+        let items = items.collect::<std::io::Result<Vec<_>>>()?;
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| -> Result<Inventory> {
+            let run = |capacity| -> Result<Inventory> {
+                let mut local = Inventory::with_capacity(capacity);
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    self.visit(item, "", false, &mut local)?;
+                }
+                // The final tree builder can merge a handful of ordered runs.
+                local.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                Ok(local)
+            };
+            let threads = items.len().clamp(1, 4);
+            let workers: Vec<_> = (1..threads)
+                .map(|_| scope.spawn(move || run(entries.div_ceil(threads))))
+                .collect();
+            let mut out = run(entries)?;
+            for job in workers {
+                let mut part = job
+                    .join()
+                    .map_err(|_| anyhow!("file scan worker failed"))??;
+                out.files.append(&mut part.files);
+                out.pending.append(&mut part.pending);
+                #[cfg(target_os = "linux")]
+                out.keys.append(&mut part.keys);
+            }
+            Ok(out)
+        })
     }
 }
 
 enum Purpose {
+    VerifiedSave,
     Save,
     Verify,
     Inspect,
 }
 
-/// Read every byte for saves and preflight checks, even with warm hints.
+/// Checkout and all destructive preflight checks always read every byte.
+/// Saving reuses only verified unchanged entries from the current snapshot.
 pub fn scan(store: &Store, tracked: &Tree, save: bool) -> Result<Tree> {
     collect(
         store,
@@ -502,36 +586,139 @@ pub fn scan(store: &Store, tracked: &Tree, save: bool) -> Result<Tree> {
     )
 }
 
-/// Only for status and diff. Hints are optional and never authorize writes.
+pub fn verified_save(store: &Store, tracked: &Tree) -> Result<Tree> {
+    collect(store, tracked, Purpose::VerifiedSave)
+}
+
+// A full read may have discovered an edit invisible to the timestamp index.
+// Discard only the disposable index. A missing index forces new content reads.
+pub fn discard_index(store: &Store) {
+    #[cfg(target_os = "linux")]
+    {
+        let path = store.root.join(".flow").join(hints::NAME);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = store;
+}
+
 pub fn inspect(store: &Store, tracked: &Tree) -> Result<Tree> {
     collect(store, tracked, Purpose::Inspect)
 }
 
-fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
-    let mut scan = Scan {
-        store,
-        tracked,
-        rules: ignore_rules(&store.root)?,
-        known: matches!(purpose, Purpose::Save)
-            .then(|| tracked.values().map(|e| e.hash.clone()).collect()),
-        #[cfg(target_os = "linux")]
-        cache: if matches!(purpose, Purpose::Inspect) {
-            hints::Cache::open(&store.root, tracked.len())
-        } else {
-            None
-        },
-        pending: Batch::default(),
-        files: Tree::new(),
-        links: Links::new(),
-    };
-    scan.visit(&store.root, "", false)?;
-    check_links(Some(&store.root), &scan.files, &scan.links)?;
-    scan.pending.flush(store)?;
-    #[cfg(target_os = "linux")]
-    if let Some(cache) = scan.cache {
-        let _ = cache.finish(&store.root);
+// Shared handling of full-scan cache misses and monitored dirty files.
+// Inspection never writes objects. Saving rechecks metadata before enqueueing
+// bytes and deduplicates new content across the whole scan.
+pub(super) struct Scanner<'a> {
+    store: &'a Store,
+    tracked: &'a Tree,
+    save: bool,
+    links: Links,
+    batch: Batch,
+    added: HashSet<String>,
+}
+
+impl<'a> Scanner<'a> {
+    pub(super) fn new(store: &'a Store, tracked: &'a Tree, save: bool) -> Self {
+        Self {
+            store,
+            tracked,
+            save,
+            links: Links::new(),
+            batch: Batch::default(),
+            added: HashSet::new(),
+        }
     }
-    Ok(scan.files)
+
+    pub(super) fn entry(
+        &mut self,
+        path: &str,
+        file: &Path,
+        metadata: &fs::Metadata,
+    ) -> Result<Entry> {
+        let mode = mode(metadata, path)?;
+        let hash = if self.save || mode == SYMLINK || metadata.len() <= 65536 {
+            let bytes = content(file, path, mode, metadata.len())?;
+            #[cfg(target_os = "linux")]
+            if self.save {
+                ensure!(
+                    hints::fields(metadata) == hints::fields(&fs::symlink_metadata(file)?),
+                    "{path} changed while saving. Retry after the edit finishes."
+                );
+            }
+            if mode == SYMLINK {
+                self.links
+                    .insert(path.to_owned(), String::from_utf8(bytes.clone())?);
+            }
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            if self.save
+                && self
+                    .tracked
+                    .get(path)
+                    .is_none_or(|entry| entry.hash != hash)
+                && self.added.insert(hash.clone())
+            {
+                self.batch.push(self.store, &hash, bytes)?;
+            }
+            hash
+        } else {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(limited_file(file, metadata.len())?)?;
+            ensure!(
+                hasher.count() <= MAX_BLOB_BYTES as u64,
+                "{path} exceeds 128 MiB"
+            );
+            hasher.finalize().to_hex().to_string()
+        };
+        Ok(Entry { mode, hash })
+    }
+
+    pub(super) fn finish(mut self, files: &Tree) -> Result<()> {
+        check_links(Some(&self.store.root), files, &self.links)?;
+        self.batch.flush(self.store)
+    }
+}
+
+fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
+    let save = matches!(purpose, Purpose::Save | Purpose::VerifiedSave);
+    let walk = Walk {
+        tracked,
+        rules: ignore_rules(read_ignore(&store.root)?.as_deref())?,
+        #[cfg(target_os = "linux")]
+        cache: if matches!(purpose, Purpose::Verify | Purpose::VerifiedSave) {
+            None
+        } else {
+            hints::Cache::open(&store.root, tracked.len(), save)
+        },
+    };
+    let mut inventory = walk.inventory(&store.root)?;
+    let mut scanner = Scanner::new(store, tracked, save);
+    #[cfg(target_os = "linux")]
+    let reused = inventory.keys.len();
+    for path in inventory.pending {
+        let (file, metadata) = locate(&store.root, &path)?;
+        let entry = scanner.entry(&path, &file, &metadata)?;
+        #[cfg(target_os = "linux")]
+        if let Some(cache) = &walk.cache {
+            if save || tracked.get(&path) == Some(&entry) {
+                if let Some(key) = cache.key(&path, &metadata, &entry.hash) {
+                    inventory.keys.push(key);
+                }
+            }
+        }
+        inventory.files.push((path, entry));
+    }
+    let files = inventory.files.into_iter().collect();
+    scanner.finish(&files)?;
+    #[cfg(target_os = "linux")]
+    if let Some(cache) = walk.cache {
+        if inventory.keys.len() > reused && files.len() <= 524288 {
+            let _ = cache.finish(store, inventory.keys.as_flattened());
+        }
+    }
+    Ok(files)
 }
 
 fn clean(store: &Store, old: &Tree) -> Result<()> {
@@ -629,7 +816,24 @@ fn stage_file(file: &Path, mode: u32, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[path = "checkout.rs"]
+mod checkout;
+pub use checkout::{resume, transition, Publication};
+
+// Fresh imports and recovery destinations do not have an earlier active
+// workspace to roll back to. Existing workspaces use transition instead.
 pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
+    let dir = TempDir::with_prefix_in("stage-", store.root.join(".flow"))?;
+    install(store, old, new, dir.path(), || Ok(()))
+}
+
+fn install(
+    store: &Store,
+    old: &Tree,
+    new: &Tree,
+    dir: &Path,
+    prepare: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     validate_tree(old)?;
     validate_tree(new)?;
     let changed: BTreeSet<_> = old
@@ -646,7 +850,8 @@ pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
         fs::symlink_metadata(&meta)?.is_dir(),
         "invalid .flow directory"
     );
-    let stage = TempDir::with_prefix_in("stage-", &meta)?;
+    let stage = dir.join("stage");
+    fs::create_dir(&stage)?;
     let mut links = Links::new();
     for (path, entry) in new {
         if entry.mode != SYMLINK && !changed.contains(path) {
@@ -661,7 +866,7 @@ pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
             links.insert(path.clone(), str::from_utf8(&bytes)?.to_owned());
         }
         if changed.contains(path) {
-            stage_file(&stage.path().join(path), entry.mode, &bytes)
+            stage_file(&stage.join(path), entry.mode, &bytes)
                 .with_context(|| format!("staging {path}. Use a case-sensitive filesystem."))?;
         }
     }
@@ -675,56 +880,42 @@ pub fn checkout(store: &Store, old: &Tree, new: &Tree) -> Result<()> {
         }
     }
 
-    // Keep recovery data on any installation error or interrupted swap.
-    let backup = TempDir::with_prefix_in("recovery-", &meta)?.keep();
-    let install = || -> Result<()> {
-        for path in &changed {
-            if let Some(entry) = old.get(*path) {
-                let file = root.join(path);
-                let original = backup.join(path);
-                fs::create_dir_all(original.parent().unwrap())?;
-                fs::rename(&file, &original)?;
-                let metadata = fs::symlink_metadata(&original)?;
-                let kind = mode(&metadata, path)?;
-                ensure!(
-                    kind == entry.mode
-                        && blake3::hash(&content(&original, path, kind, metadata.len())?)
-                            .to_hex()
-                            .as_str()
-                            == entry.hash,
-                    "concurrent local edit at {path}"
-                );
-                for dir in file.ancestors().skip(1) {
-                    if dir == root || fs::remove_dir(dir).is_err() {
-                        break;
-                    }
+    let backup = dir.join("backup");
+    fs::create_dir(&backup)?;
+    prepare()?;
+    for path in &changed {
+        if let Some(entry) = old.get(*path) {
+            let file = root.join(path);
+            let original = backup.join(path);
+            fs::create_dir_all(original.parent().unwrap())?;
+            fs::rename(&file, &original)?;
+            let metadata = fs::symlink_metadata(&original)?;
+            let kind = mode(&metadata, path)?;
+            ensure!(
+                kind == entry.mode
+                    && blake3::hash(&content(&original, path, kind, metadata.len())?)
+                        .to_hex()
+                        .as_str()
+                        == entry.hash,
+                "concurrent local edit at {path}"
+            );
+            for dir in file.ancestors().skip(1) {
+                if dir == root || fs::remove_dir(dir).is_err() {
+                    break;
                 }
             }
         }
-        // Hard links have create-new semantics. Never overwrite edits made
-        // after preflight, including ignored files and dangling links.
-        for path in &changed {
-            if let Some(entry) = new.get(*path) {
-                destination(root, path, &Tree::new())?;
-                let file = root.join(path);
-                fs::create_dir_all(file.parent().unwrap())?;
-                #[cfg(unix)]
-                if entry.mode == SYMLINK {
-                    std::os::unix::fs::symlink(&links[*path], file)?;
-                    continue;
-                }
-                fs::hard_link(stage.path().join(path), file)?;
-            }
+    }
+    // Link even symlinks from staging, so rollback can identify the exact
+    // directory entry we installed. A hard link never overwrites a new edit.
+    for path in &changed {
+        if new.contains_key(*path) {
+            destination(root, path, &Tree::new())?;
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::hard_link(stage.join(path), file)?;
         }
-        Ok(())
-    };
-    install().with_context(|| {
-        format!(
-            "checkout incomplete. Inspect saved files in {}",
-            backup.display()
-        )
-    })?;
-    fs::remove_dir_all(backup)?;
+    }
     Ok(())
 }
 
@@ -754,13 +945,90 @@ mod tests {
         }
         let files = scan(&store, &Tree::new(), true).unwrap();
         let cache = store.root.join(".flow").join(hints::NAME);
-        assert!(!cache.exists());
         // Move HEAD onto a later filesystem clock tick.
         thread::sleep(std::time::Duration::from_millis(16));
         store.persist("record files").unwrap();
         assert_eq!(inspect(&store, &files).unwrap(), files);
         assert_eq!(fs::metadata(&cache).unwrap().len(), 33 * 32);
         (dir, store, files, cache)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn first_save_primes_index_for_parallel_scan_without_status() {
+        let (_dir, store) = project();
+        for folder in 0..8 {
+            let dir = store.root.join(format!("d{folder}"));
+            fs::create_dir(&dir).unwrap();
+            for file in 0..64 {
+                fs::write(dir.join(format!("f{file}")), b"shared").unwrap();
+            }
+        }
+        // All files were created after HEAD and before the save's marker.
+        thread::sleep(std::time::Duration::from_millis(16));
+        let saved = scan(&store, &Tree::new(), true).unwrap();
+        assert_eq!(saved.len(), 512);
+        let cache = hints::Cache::open(&store.root, saved.len(), true).unwrap();
+        let walk = Walk {
+            tracked: &saved,
+            rules: HashSet::new(),
+            cache: Some(cache),
+        };
+        let first = walk.inventory(&store.root).unwrap();
+        assert_eq!(first.files.len(), saved.len());
+        assert!(first.pending.is_empty());
+        fs::write(store.root.join("d4/f31"), b"edited").unwrap();
+        fs::remove_file(store.root.join("d1/f63")).unwrap();
+        let next = walk.inventory(&store.root).unwrap();
+        assert_eq!(next.files.len(), 510);
+        assert_eq!(next.pending, ["d4/f31"]);
+        let changed = scan(&store, &saved, true).unwrap();
+        assert_eq!(changed, scan(&store, &saved, false).unwrap());
+        assert_eq!(store.blob(&changed["d4/f31"].hash).unwrap(), b"edited");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn regular_file_open_refuses_replacement_links_and_pipes() {
+        use rustix::fs::{mkfifoat, Mode, CWD};
+        let (dir, store) = project();
+        let path = dir.path().join("item");
+        fs::write(&path, "plain file").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(store.root.join(".flow/HEAD"), &path).unwrap();
+        assert!(limited_file(&path, metadata.len()).is_err());
+        fs::remove_file(&path).unwrap();
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        // Keep the test bounded even if an implementation omits O_NONBLOCK.
+        let _peer = File::options().read(true).write(true).open(&path).unwrap();
+        assert!(limited_file(&path, metadata.len()).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stale_directory_type_cannot_traverse_a_replacement_link() {
+        let (_dir, store) = project();
+        let folder = store.root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let item = fs::read_dir(&store.root)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|d| d.file_name() == "folder")
+            .unwrap();
+        assert!(item.file_type().unwrap().is_dir());
+        fs::remove_dir(&folder).unwrap();
+        let outside = tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+        let walk = Walk {
+            tracked: &Tree::new(),
+            rules: HashSet::new(),
+            cache: None,
+        };
+        let mut inventory = Inventory::default();
+        // Some filesystems refresh d_type and classify this as a new link.
+        let result = walk.visit(&item, "", false, &mut inventory);
+        assert!(result.is_err() || inventory.pending == ["folder"]);
     }
 
     #[test]

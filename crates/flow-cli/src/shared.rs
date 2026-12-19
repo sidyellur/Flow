@@ -167,7 +167,7 @@ pub fn exchange(cli: &Cli, store: &mut Store, submit: bool) -> Result<()> {
     if merged != tree {
         let message = format!("Sync {}/{} at {target}", link.repo, link.branch);
         let new = reconcile::record(store, vec![head], merged.clone(), &message)?;
-        working::checkout(store, &tree, &merged)?;
+        working::transition(store, &tree, &new, working::Publication::Operation)?;
         store
             .state
             .workspaces

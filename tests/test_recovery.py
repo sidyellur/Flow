@@ -125,6 +125,28 @@ class Recovery(unittest.TestCase):
             self.flow("backup", self.home / name, success=False)
             self.flow("recover", self.archive, self.home / name, success=False)
 
+    def test_recovery_limit_counts_each_path_before_creating_destination(self):
+        content = bytes(32 * 1024)
+        for i in range(20):
+            (self.repo / f"copy-{i}").write_bytes(content)
+        self.flow("save", "Shared content")
+        self.flow("backup", self.archive)
+        self.assertLess(self.archive.stat().st_size, len(content))
+
+        size = len(content) * 20
+        for limit in ["invalid", "-1", str(size - 1)]:
+            with self.subTest(limit=limit):
+                self.env["FLOW_RECOVER_MAX_BYTES"] = limit
+                err = self.flow("recover", self.archive, self.destination, success=False)
+                self.assertIn(b"FLOW_RECOVER_MAX_BYTES", err)
+                self.assertFalse(self.destination.exists())
+                self.assertFalse(list(self.home.glob(".flow-recover-*")))
+
+        self.env["FLOW_RECOVER_MAX_BYTES"] = str(size)
+        self.flow("recover", self.archive, self.destination)
+        for i in range(20):
+            self.assertEqual((self.destination / f"copy-{i}").read_bytes(), content)
+
     def test_bad_archive_fails_before_destination_creation(self):
         self.flow("backup", self.archive)
         raw = self.archive.read_bytes()

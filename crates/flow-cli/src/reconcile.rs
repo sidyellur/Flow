@@ -1,16 +1,38 @@
 //! Three-way integration for immutable local snapshots. The caller publishes
 //! the returned revision only after a successful checkout or submit.
-use anyhow::{bail, ensure, Context, Result};
-use flow_core::{merge_bytes, Conflict};
+use anyhow::{bail, ensure, Result};
+use flow_core::{merge_bytes, path_collisions, Conflict, ErrorResponse, Patch};
 use flow_local::{Entry, Revision, Store, Tree, SYMLINK};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-pub fn changed<'a>(old: &'a Tree, new: &'a Tree) -> BTreeSet<&'a str> {
-    old.keys()
-        .chain(new.keys())
-        .filter(|p| old.get(*p) != new.get(*p))
-        .map(String::as_str)
-        .collect()
+pub fn changed<'a>(old: &'a Tree, new: &'a Tree) -> Vec<&'a str> {
+    use std::cmp::Ordering;
+    // Both trees are sorted. Walk each once instead of looking every key
+    // up in both trees, and allocate only for paths which actually changed.
+    let mut paths = Vec::new();
+    let mut left = old.iter().peekable();
+    let mut right = new.iter().peekable();
+    while let (Some(&(a, before)), Some(&(b, after))) = (left.peek(), right.peek()) {
+        match a.cmp(b) {
+            Ordering::Less => {
+                paths.push(a.as_str());
+                left.next();
+            }
+            Ordering::Greater => {
+                paths.push(b.as_str());
+                right.next();
+            }
+            Ordering::Equal => {
+                if before != after {
+                    paths.push(a.as_str());
+                }
+                left.next();
+                right.next();
+            }
+        }
+    }
+    paths.extend(left.chain(right).map(|(key, _)| key.as_str()));
+    paths
 }
 
 pub fn record(store: &Store, parents: Vec<String>, tree: Tree, message: &str) -> Result<String> {
@@ -18,11 +40,14 @@ pub fn record(store: &Store, parents: Vec<String>, tree: Tree, message: &str) ->
         !message.trim().is_empty() && message.len() <= 16384 && !message.contains('\0'),
         "Enter a message between 1 byte and 16 KiB."
     );
-    let author = ["FLOW_AUTHOR", "USER"]
-        .iter()
-        .filter_map(|s| std::env::var(s).ok())
-        .find(|a| !a.trim().is_empty() && !a.chars().any(char::is_control))
-        .unwrap_or_else(|| "local".to_owned());
+    let author = match std::env::var("FLOW_AUTHOR") {
+        Ok(name) if crate::bridge::valid_author(&name) => name,
+        Err(std::env::VarError::NotPresent) => std::env::var("USER")
+            .ok()
+            .filter(|name| crate::bridge::valid_author(name))
+            .unwrap_or_else(|| "local".to_owned()),
+        _ => bail!("Invalid FLOW_AUTHOR. Use a plain name or Name <email>."),
+    };
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
@@ -52,16 +77,17 @@ pub fn contains(store: &Store, head: &str, ancestor: &str) -> Result<bool> {
 
 // Propagate reachability from each tip over both parents. For a unique
 // merge base, only one common ancestor can have no common child.
-fn base(store: &Store, ours: &str, theirs: &str) -> Result<String> {
+// None denotes several maximal bases. Unrelated histories remain an error.
+fn base(store: &Store, ours: &str, theirs: &str) -> Result<Option<String>> {
     if ours == theirs {
-        return Ok(ours.to_owned());
+        return Ok(Some(ours.to_owned()));
     }
     let mut graph = BTreeMap::new();
     for (tip, flag, other) in [(ours, 1, theirs), (theirs, 2, ours)] {
         let mut todo = vec![tip.to_owned()];
         while let Some(id) = todo.pop() {
             if id == other {
-                return Ok(id);
+                return Ok(Some(id));
             }
             let (flags, parents) = match graph.entry(id) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
@@ -86,14 +112,11 @@ fn base(store: &Store, ours: &str, theirs: &str) -> Result<String> {
             common.remove(parent);
         }
     }
-    ensure!(
-        common.len() <= 1,
-        "Multiple merge bases. Reapply the edits in a fresh workspace."
-    );
-    common
-        .first()
-        .map(|s| s.to_string())
-        .context("The revisions have unrelated histories.")
+    match common.len() {
+        0 => bail!("The revisions have unrelated histories."),
+        1 => Ok(common.into_iter().next().cloned()),
+        _ => Ok(None),
+    }
 }
 
 fn conflict(path: &str, kind: &str, base: &Tree, ours: &Tree, theirs: &Tree) -> Conflict {
@@ -114,8 +137,20 @@ pub(crate) fn merge_trees(
     theirs: &Tree,
 ) -> Result<(Tree, Vec<Conflict>)> {
     let mut tree = ours.clone();
-    let mut conflicts = Vec::new();
-    for path in changed(base, theirs) {
+    let incoming = changed(base, theirs);
+    // Compare the edits, not partially merged output. A delete/edit at a
+    // replaced file is already a conflict, even when a child was added.
+    let patch = |side: &Tree, paths: &[&str]| -> Patch {
+        paths
+            .iter()
+            .map(|&p| (p.into(), side.get(p).map(|e| e.hash.clone())))
+            .collect()
+    };
+    let mut conflicts = path_collisions(
+        &patch(ours, &changed(base, ours)),
+        &patch(theirs, &incoming),
+    );
+    for path in incoming {
         let (b, o, t) = (base.get(path), ours.get(path), theirs.get(path));
         if o == t {
             continue;
@@ -162,18 +197,6 @@ pub(crate) fn merge_trees(
         };
         tree.insert(path.into(), Entry { hash, mode });
     }
-    let mut collisions = BTreeSet::new();
-    for path in tree.keys() {
-        for (at, _) in path.match_indices('/') {
-            if tree.contains_key(&path[..at]) {
-                collisions.insert(&path[..at]);
-                collisions.insert(path.as_str());
-            }
-        }
-    }
-    for p in collisions {
-        conflicts.push(conflict(p, "file_directory", base, ours, theirs));
-    }
     Ok((tree, conflicts))
 }
 
@@ -184,21 +207,29 @@ pub enum ResultHead {
 
 pub fn merge(store: &Store, ours: &str, theirs: &str, submitting: bool) -> Result<ResultHead> {
     let common = base(store, ours, theirs)?;
-    if common == ours {
+    if common.as_deref() == Some(ours) {
         return Ok(ResultHead::Ready(theirs.into()));
     }
-    if common == theirs {
+    if common.as_deref() == Some(theirs) {
         return Ok(ResultHead::Ready(ours.into()));
     }
-    let (tree, conflicts) = merge_trees(
-        store,
-        &store.revision(&common)?.tree,
-        &store.revision(ours)?.tree,
-        &store.revision(theirs)?.tree,
-    )?;
-    if !conflicts.is_empty() {
-        return Ok(ResultHead::Conflicts(conflicts));
-    }
+    let left = store.revision(ours)?.tree;
+    let right = store.revision(theirs)?.tree;
+    // Two opposite merges can have the exact same files and modes. Join
+    // their history without choosing either of several incomparable bases.
+    let tree = if left == right {
+        left
+    } else {
+        let common = common.ok_or_else(|| flow_client::ApiError {
+            status: 409,
+            detail: ErrorResponse::ambiguous_base(),
+        })?;
+        let (tree, conflicts) = merge_trees(store, &store.revision(&common)?.tree, &left, &right)?;
+        if !conflicts.is_empty() {
+            return Ok(ResultHead::Conflicts(conflicts));
+        }
+        tree
+    };
     crate::working::check_snapshot(store, &tree)?;
     let (first, second) = if submitting {
         (theirs, ours)
