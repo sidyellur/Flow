@@ -24,9 +24,11 @@ def fixture(files):
 
 
 def disk(path):
+    packs = "objects/pack/*.pack" if path.name == ".git" else "*packs/*.pack"
     return {
         "allocated_bytes": int(subprocess.check_output(["du", "-sB1", path]).split()[0]),
         "apparent_bytes": int(subprocess.check_output(["du", "-sb", path]).split()[0]),
+        "pack_files": len(list(path.glob(packs))),
     }
 
 
@@ -128,8 +130,7 @@ class Driver:
                   for p in (top.rglob("*") if top.is_dir() else [top]) if p.is_file()}
         check(actual == expected, f"{self.name} working copy differs from expected tree")
 
-    def verify(self, expected, original, revisions):
-        self.sizes["final"] = disk(self.meta)
+    def verify_revisions(self, expected, revisions):
         self.status(timed=False)
         self.verify_tree(expected)
         history = self.read_history(len(revisions))
@@ -139,6 +140,22 @@ class Driver:
             args = (f"{rev}:{path}",) if self.git else (rev, path)
             check(self.command("show", *args) == content,
                   f"{self.name} wrong historical bytes at {message} {path}")
+        return history
+
+    def verify(self, expected, original, revisions, pack):
+        self.sizes["final"] = disk(self.meta)
+        history = self.verify_revisions(expected, revisions)
+        if pack:
+            # Keep manual maintenance separate from automatic packing during
+            # normal saves, which remains part of the save measurement.
+            args = ("gc", "--quiet") if self.git else ("pack",)
+            self.sizes["before_pack"] = disk(self.meta)
+            self.command(*args, measure="manual_pack")
+            self.sizes["after_pack"] = disk(self.meta)
+            args = ("fsck", "--full") if self.git else ("doctor",)
+            self.command(*args)
+            check(self.verify_revisions(expected, revisions) == history,
+                  f"{self.name} history changed during packing")
         if self.git:
             tracked = self.command("ls-tree", "-r", "--name-only", "HEAD").decode().splitlines()
             check(set(tracked) == set(expected), "Git tracking mismatch")
@@ -156,7 +173,7 @@ def summarize(samples):
             "p95_ms": values[math.ceil(0.95 * len(values)) - 1]}
 
 
-def trial(drivers, data, edits):
+def trial(drivers, data, edits, pack):
     expected = data.copy()
     for driver in drivers:
         driver.populate(data)
@@ -189,7 +206,7 @@ def trial(drivers, data, edits):
         binary = new
 
     for driver in drivers:
-        driver.verify(expected, data, revisions)
+        driver.verify(expected, data, revisions, pack)
     return {d.name: {"samples_ms": d.times, "metadata": d.sizes} for d in drivers}
 
 
@@ -201,6 +218,8 @@ def main():
     ap.add_argument("--temp-dir", type=Path)
     ap.add_argument("--out", type=Path)
     ap.add_argument("--system", choices=["git", "flow", "both"], default="both")
+    ap.add_argument("--pack", action="store_true",
+                    help="also time flow pack and git gc after normal saves and verify integrity")
     args = ap.parse_args()
     if args.files < 2 or not 1 <= args.edits <= 1000 or args.trials < 1:
         ap.error("require >=2 files, 1–1000 edits and >=1 trial")
@@ -222,7 +241,7 @@ def main():
                 drivers.reverse()
             for d in drivers:
                 results[d.name] = d.command("--version").decode().strip()
-            report = trial(drivers, data, args.edits)
+            report = trial(drivers, data, args.edits, args.pack)
             results["trials"].append(report)
             for name, stats in report.items():
                 times = stats["samples_ms"]

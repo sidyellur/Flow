@@ -1,6 +1,8 @@
 # Comparing Flow and Git
 
-See [measured results](RESULTS.md) for one run. These scripts measure the cost of many independent assignments sharing a starting revision. The workloads deliberately exercise small, sparse edits and a single integration target. They do not measure compilation, tests, model inference, bulk checkouts, remote hosting, or offline use.
+For a single developer with a full working copy, see [local benchmarks](OFFLINE.md). The local test includes automatic packing, separate manual maintenance and disk usage. It requires no server or credentials.
+
+The [server results](RESULTS.md) and instructions below cover many independent assignments sharing a starting revision. These workloads exercise small, sparse edits and a single integration target. They exclude compilation, tests, model inference, bulk checkouts and remote hosting.
 
 ## One developer at a terminal
 
