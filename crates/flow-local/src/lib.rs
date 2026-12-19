@@ -92,7 +92,10 @@ pub struct Operation {
     pub state: State,
 }
 
+mod pack;
+
 pub struct Store {
+    packs: pack::Packs,
     pub root: PathBuf,
     pub state: State,
     meta: PathBuf,
@@ -256,6 +259,7 @@ impl Store {
             root,
             meta,
             _lock: guard,
+            packs: Default::default(),
             head: String::new(),
             state: State {
                 active: "default".into(),
@@ -301,6 +305,7 @@ impl Store {
             root,
             meta,
             _lock: guard,
+            packs: Default::default(),
             head: String::new(),
             state: State {
                 active: String::new(),
@@ -362,7 +367,12 @@ impl Store {
     fn check_links<'a>(&self, kind: &str, ids: impl Iterator<Item = &'a String>) -> Result<()> {
         let root = self.kind_dir(kind)?;
         let mut previous = None;
-        for id in ids.collect::<BTreeSet<_>>() {
+        let loose = if kind == "blobs" {
+            self.unpacked_ids(ids)?
+        } else {
+            ids.collect()
+        };
+        for id in loose {
             validate_hash(id)?;
             let shard = &id[..2];
             if previous != Some(shard) {
@@ -375,6 +385,16 @@ impl Store {
     }
 
     pub fn objects(&self, kind: &str) -> Result<Vec<String>> {
+        let mut ids = self.loose_objects(kind)?;
+        if kind == "blobs" {
+            ids.extend(self.packed_ids()?);
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        Ok(ids)
+    }
+
+    fn loose_objects(&self, kind: &str) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         for item in fs::read_dir(self.kind_dir(kind)?)? {
             let item = item?;
@@ -409,6 +429,30 @@ impl Store {
     }
 
     fn read_limited(&self, kind: &str, id: &str, max: usize) -> Result<Vec<u8>> {
+        if kind != "blobs" {
+            return self.read_loose(kind, id, max);
+        }
+        validate_hash(id)?;
+        // Snapshot chunks are normally loose. Inspecting a new snapshot
+        // should not load the entire catalog of historical packed blobs.
+        if max < MAX_BLOB_BYTES {
+            return match self.read_loose(kind, id, max) {
+                Err(e)
+                    if e.downcast_ref::<io::Error>()
+                        .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+                {
+                    self.packed_blob(id, max)?.ok_or(e)
+                }
+                result => result,
+            };
+        }
+        match self.packed_blob(id, max)? {
+            Some(bytes) => Ok(bytes),
+            None => self.read_loose(kind, id, max),
+        }
+    }
+
+    fn read_loose(&self, kind: &str, id: &str, max: usize) -> Result<Vec<u8>> {
         let path = self.path(kind, id, false)?;
         regular(&path)?;
         let mut bytes = Vec::new();
@@ -429,6 +473,9 @@ impl Store {
             "{kind} object exceeds size limit"
         );
         let id = blake3::hash(bytes).to_hex().to_string();
+        if kind == "blobs" && self.packed_blob(&id, limit(kind))?.is_some() {
+            return Ok(id);
+        }
         let path = self.path(kind, &id, true)?;
         if path.try_exists()? {
             self.read_object(kind, &id)?;
@@ -453,6 +500,15 @@ impl Store {
         }
         sync(path.parent().unwrap())?;
         Ok(id)
+    }
+
+    /// Maintain the original portable backup format even when a source
+    /// blob shares a zstd frame with other files in a local pack.
+    pub fn archive_blob(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        validate_hash(id)?;
+        self.packed_blob(id, MAX_BLOB_BYTES)?
+            .map(|data| Ok(zstd::bulk::compress(&data, 3)?))
+            .transpose()
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {

@@ -90,6 +90,9 @@ const KINDS: [&str; 3] = ["operations", "revisions", "blobs"];
 type Inventory = [Vec<String>; 3];
 
 fn audit(store: &Store) -> Result<(Report, Inventory)> {
+    // Verify every physical block, including redundant copies left by a
+    // crash. Avoid inflating the same blocks again in arbitrary hash order.
+    store.verify_packs()?;
     let ops = store.objects("operations")?;
     let revs = store.objects("revisions")?;
     let blobs = store.objects("blobs")?;
@@ -148,6 +151,9 @@ fn audit(store: &Store) -> Result<(Report, Inventory)> {
         }
     }
     for id in &blobs {
+        if store.is_packed(id)? {
+            continue;
+        }
         store
             .blob(id)
             .with_context(|| format!("invalid blob {id}"))?;
@@ -270,13 +276,23 @@ pub fn backup(store: &Store, destination: &Path) -> Result<Report> {
     };
     out.write_all(MAGIC)?;
     out.write_all(store.head().as_bytes())?;
-    for (kind, ids) in KINDS.into_iter().zip(inventory) {
+    for (kind, mut ids) in KINDS.into_iter().zip(inventory) {
+        if kind == "blobs" {
+            store.order_for_backup(&mut ids)?;
+        }
         let base = store.root.join(".flow").join(kind);
         out.write_all(&(ids.len() as u64).to_le_bytes())?;
         for id in ids {
+            out.write_all(id.as_bytes())?;
+            if kind == "blobs" {
+                if let Some(frame) = store.archive_blob(&id)? {
+                    out.write_all(&(frame.len() as u64).to_le_bytes())?;
+                    out.write_all(&frame)?;
+                    continue;
+                }
+            }
             let mut source = File::open(base.join(&id[..2]).join(&id))?;
             let size = source.metadata()?.len();
-            out.write_all(id.as_bytes())?;
             out.write_all(&size.to_le_bytes())?;
             ensure!(
                 io::copy(&mut source, &mut out)? == size,

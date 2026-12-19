@@ -58,6 +58,8 @@ enum Command {
     },
     /// Check local history, object integrity and workspace references.
     Doctor,
+    /// Verify local history and compact stored blobs without moving any revision.
+    Pack,
     /// Save a verified archive of local history outside the working copy.
     Backup { destination: PathBuf },
     /// Reopen a trusted local backup in a new directory.
@@ -419,7 +421,7 @@ impl Cli {
             Init { .. } | Open { .. } | Import { .. } | Recover { .. } => unreachable!(),
             Sync {server:true} | Submit {server:true,..} => bail!("Already using a server checkout. Omit --server."),
             Connect {..} | Disconnect => bail!("Connections are managed from local repositories. This checkout already uses a server."),
-            Export { .. } | Backup { .. } | Doctor | Timeline { .. }
+            Export { .. } | Backup { .. } | Doctor | Pack | Timeline { .. }
             | Workspace {action:WorkspaceCommand::Recover { .. }} =>
                 bail!("This command requires a local Flow repository. For shared server backups use scripts/backup.sh."),
             Start { task, branch } => {

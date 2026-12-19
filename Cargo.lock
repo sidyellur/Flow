@@ -522,7 +522,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flow-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "flow-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "flow-core",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "flow-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "diffy",
  "proptest",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "flow-local"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "flow-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "flow-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",

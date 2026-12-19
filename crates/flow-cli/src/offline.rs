@@ -359,6 +359,15 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
 
     match &cli.command {
         Init { .. } | Open { .. } | Import { .. } | Recover { .. } => unreachable!(),
+        Pack => {
+            // Check the entire reference graph before reclaiming any storage.
+            crate::safety::doctor(store)?;
+            let packed = store.pack()?;
+            cli.print(
+                json!({"packed":packed}),
+                format!("Compacted local storage. {packed} new blobs packed."),
+            )
+        }
         Doctor => {
             let report = crate::safety::doctor(store)?;
             cli.print(&report,format!("Verified {} operations, {} revisions and {} blobs across {} branches and {} workspaces.",

@@ -59,6 +59,16 @@ flow disconnect
 - Servers currently represent regular file bytes only. Flow refuses to exchange executable files or symlinks through this link. Use [Git export](git.md) or [Flow backups](recovery.md) to preserve them. Server visibility applies as soon as data is uploaded, before integration.
 - The link stores the server address, branch, workspace and synchronization information locally. Tokens are read from the environment. Disconnecting removes only this link. Backups omit it, so a restored copy starts offline.
 
+## Compact a local project
+
+Run `flow pack` from the local project. It verifies saved history and combines stored file contents, snapshot chunks and imported Git metadata into one pack. The operation leaves working files, unsaved edits, branch tips, workspace heads and the operation timeline alone. It holds the repository lock and requires free disk space for the new pack alongside the old data. Run it when the project is idle. Use `flow doctor` to check integrity separately.
+
+Large saves write batches of 256 or more distinct candidate blobs directly into packs. Each batch is limited to 16,384 items and 32 MiB of input. Smaller saves and individual files larger than the batch budget use loose objects. New edits can coexist with previous packs. Git imports and recovery create loose objects, so consider running `flow pack` afterwards. No command here prunes unreachable history.
+
+The `.flow/packs` directory contains immutable files with an embedded checksummed index. Small blobs share independently compressed blocks up to 256 KiB. Larger blobs get their own blocks. Flow caps each pack index at 128 MiB. Catalog memory scales with the total number of packed blobs. If the combined index would exceed that limit, manual compaction stops and leaves existing packs in place. Local revisions and operation records stay separate. Flow verifies a new pack before publication and syncs it before removing old copies. An interruption can leave redundant copies or a temporary `.flow/.pack-*` file. Keep the original directory, run `flow doctor` and retry `flow pack` to consolidate published copies. A damaged copy will stop verification. Follow the [recovery guide](recovery.md) if that happens.
+
+**Compatibility** — Flow 0.3 reads 0.2 repositories. Use 0.3 or later for a repository once a pack exists. Portable backups still store individual objects. To get a loose copy, run `flow backup` and `flow recover` into a fresh directory and verify it before switching. Keep a separate backup of your original project.
+
 ## Persistence and limitations
 
 The embedded Rust store uses immutable, compressed objects. A BLAKE3 digest of the original bytes identifies each object. A revision contains metadata, parents and a reference to its snapshot. Snapshots are sorted maps of paths, digests and file modes, split into reusable chunks. Reading history can skip the file maps. The service and local store share validation and merge primitives but have different storage formats.
@@ -67,4 +77,4 @@ An operation records the previous operation, branch heads, workspaces and the ac
 
 On Linux, `save`, `status` and `diff` walk the directory tree and can reuse a tracked file's content ID without opening it. A checksummed index in `.flow/inspect-v1` binds the path and saved content ID to the device, inode, size, mode, and modification and change timestamps. Flow reads new, ambiguous and changed files, including files with timestamps too close to the scan. A missing or damaged index causes a fresh read. Checkout safety checks always read the contents. Avoid concurrent editing during a save. Use a local filesystem that updates change timestamps reliably.
 
-Files may be up to 128 MiB, with an aggregate snapshot metadata limit of 256 MiB. Regular file bytes, owner-executable intent and safe relative symlink targets are versioned. Ownership, other permission bits, hard-link identity, extended attributes, empty directories and special files are outside the model. There is no automatic packing or garbage collection. Read the [measurements](../benchmarks/OFFLINE.md) before moving a large tree.
+Files may be up to 128 MiB, with an aggregate snapshot metadata limit of 256 MiB. Regular file bytes, owner-executable intent and safe relative symlink targets are versioned. Ownership, other permission bits, hard-link identity, extended attributes, empty directories and special files are outside the model. Read the [measurements](../benchmarks/OFFLINE.md) before moving a large tree.

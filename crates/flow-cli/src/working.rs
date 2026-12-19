@@ -237,6 +237,13 @@ impl Batch {
     }
 
     fn flush(&mut self, store: &Store) -> Result<()> {
+        // A bulk save writes new data directly into a verified pack. Keep
+        // small edits loose to avoid rewriting earlier frames on every save.
+        if self.blobs.len() >= 256 {
+            store.put_blobs(self.blobs.drain(..).map(Ok))?;
+            self.bytes = 0;
+            return Ok(());
+        }
         let next = AtomicUsize::new(0);
         let write = || -> Result<()> {
             while let Some((id, bytes)) = self.blobs.get(next.fetch_add(1, Ordering::Relaxed)) {
