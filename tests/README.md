@@ -1,5 +1,7 @@
 # Acceptance tests
 
+For offline checks build the CLI with `cargo build --locked --bin flow` and run `python3 -m unittest discover -s tests -p test_offline.py -v`. Repeat with `test_bridge.py`, `test_recovery.py` and `test_faults.py` for Git exchange, archive verification and Linux failure injection. The complete suite below also covers the connected local workflow using a disposable server. Use Git 2.47+ for the full exchange tests.
+
 The Python 3.9+ suite drives the real CLI and HTTP service with the standard library. It creates repositories with randomly generated names and test memberships. Use a **disposable** PostgreSQL database, object directory, and administrator token. The suite leaves the repositories intact for inspection.
 
 From the repository root, build both binaries. Set `DATABASE_URL` to an empty test database and run the full suite.

@@ -1,20 +1,49 @@
 # Flow
 
-**Version control for humans and concurrent agents.** Flow is a self-hosted, online-first version control system written in Rust. A developer can save a revision without moving a shared branch. An agent can read and update a few files through HTTP without copying the rest of the repository.
+**Version control for humans and concurrent agents.** Use Flow as a single offline binary, or run a shared server for teams and agents. Both modes save revisions in isolated workspaces. You decide when to integrate them. Neither mode requires an AI service.
 
-```text
-                 ┌── workspace A ── save ── submit ──┐
-main @ r1 ──────┤                                   ├── main @ r3
-                 └── workspace B ── save ── submit ──┘
-```
-
-A workspace points to an immutable revision. On submission, Flow checks the proposed result against the current target, merges compatible changes, enforces repository policy, and advances the branch atomically. If there is a conflict, both saved versions remain available. All of this runs without an AI model.
-
-**V1 is experimental.** Try a disposable project first. Keep your current version history and independent backups until you have tested recovery and your workload. Flow uses its own protocol. It cannot open a Git repository in place or exchange commits with a Git remote.
-
-[Quickstart](#quickstart) · [Commands](#everyday-commands) · [HTTP API](docs/protocol.md) · [Git comparison](benchmarks/RESULTS.md) · [Recovery](#back-up-and-restore)
+[Local guide](docs/local.md) · [Git import and export](docs/git.md) · [Backups](docs/recovery.md) · [Server setup](#server-setup) · [Agent API](docs/protocol.md) · [Local benchmarks](benchmarks/OFFLINE.md) · [Server benchmarks](benchmarks/RESULTS.md)
 
 ## Quickstart
+
+On Linux, install the CLI from this checkout with stable Rust, Cargo and a C compiler. This command installs a program called `flow`. Check for an existing program with the same name first. For a prebuilt package, follow its `INSTALL.md`.
+
+```sh
+cargo install --locked --path crates/flow-cli
+export PATH="$HOME/.cargo/bin:$PATH"
+```
+
+Start in any disposable directory outside the source checkout. Local use needs no server, database setup, credentials or Git installation.
+
+```sh
+cd "$(mktemp -d)"
+flow init
+printf 'Hello, Flow!\n' > hello.txt
+flow status
+flow save "First draft"
+flow submit
+flow history
+flow doctor
+```
+
+**Flow 0.2.0 is experimental.** Keep your original history and independent backups while evaluating it. Local mode saves regular files, executable bits and safe relative symlinks. The online server stores regular file paths and bytes. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
+
+## Choose a workflow
+
+| Goal | Commands |
+| --- | --- |
+| Work offline in the current folder | `flow init`, then `flow save "Message"` |
+| Try a copy of a Git project | `flow import ./project ./project-flow` |
+| Export saved history to a new Git directory | `flow export --git ../project-git` |
+| Verify and protect local history | `flow doctor`, `flow backup ../project.flowbackup` |
+| Recover into a fresh directory | `flow recover ../project.flowbackup ../restored` |
+| Recover a deleted workspace | `flow timeline`, `flow workspace recover NAME` |
+| Connect the active local workspace to a shared server | `flow connect REPO`, `flow sync --server`, `flow submit --server` |
+| Use the original server-only workflow | `flow init REPO` or `flow open REPO` |
+
+Git exchange uses the installed Git executable for a one-time transfer of supported branch histories. Keep the source intact. Tags, submodules, uncommitted work, and continuous Git remote sync are outside this release. Read the [Git guide](docs/git.md) before importing. Explicit server exchange transfers [regular file snapshots](docs/local.md#connect-one-workspace-to-a-shared-flow-server).
+
+## Server setup
 
 Use a Linux host with Docker Compose v2, BuildKit, stable Rust (1.96+ with Cargo and a C compiler), and OpenSSL. Start in the directory containing this README. The server image and local CLI are separate builds. Compose stores PostgreSQL metadata and immutable file objects in two persistent named volumes. It publishes only the HTTP port, on loopback.
 
@@ -58,14 +87,14 @@ Run `docker compose stop` to pause the deployment and `docker compose up -d --wa
 
 | Command | Effect |
 | --- | --- |
-| `flow init REPO [DIR]` | Create a repository and open a workspace in a new or empty directory. |
+| `flow init REPO [DIR]` | Create a shared repository. With no arguments, initialize the current directory locally. |
 | `flow open REPO [DIR]` | Open an existing project as a writer or administrator. Add `--branch NAME` or repeat `--sparse PATH` for selected files or directories. |
 | `flow start "Task description"` | Start a new workspace at the latest target after integration, or continue from your saved work while integration is pending. Use `--branch main` for the latest main. |
 | `flow status` | Inspect edits and compare workspace and target state. |
 | `flow save "Message"` | Save changes to tracked files, deletions, and new unignored files as an immutable server revision. |
 | `flow submit` | Integrate into the target branch or return a conflict, policy failure, or review request. Run `flow sync` to bring other integrated edits into your workspace. |
 
-**Check your files before saving.** Keep credentials outside the workspace. V1 tracks file bytes and paths, up to 128 MiB per file. It does not preserve executable bits, symlinks, ownership, or empty directories. Use a case-sensitive filesystem. See the [storage model and path rules](docs/data-model.md).
+**Check your files before saving.** Keep credentials outside the workspace. The server tracks file bytes and paths up to 128 MiB per file. Only local repositories preserve executable bits and supported symlinks. Neither preserves ownership or empty directories. Use a case-sensitive filesystem. See the [storage model and path rules](docs/data-model.md).
 
 ### Keep generated files out of history
 
@@ -104,6 +133,8 @@ Restrict database and object-store access to the server. Keep credentials out of
 
 ## Back up and restore
 
+For local repositories, see [local backup and recovery](docs/recovery.md). The following procedure covers the shared server.
+
 Keep PostgreSQL and the object store together. A local workspace may hold only a small part of history. Run the scripts below from the checkout on Linux with Docker Compose and `sha256sum`. Preserve the deployment configuration, .env, and software version separately. Keep the backup private and copy it to independent storage.
 
 Stop all writers for the entire snapshot. If a command fails, isolate the partial backup and inspect the failure before continuing.
@@ -138,7 +169,7 @@ Record the recovery project name and verify branch tips, historical revisions, a
 
 ## Build a portable release
 
-On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-v1-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
+On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.2.0-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
 
 ## Development and verification
 

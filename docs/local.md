@@ -1,0 +1,68 @@
+# Local projects
+
+A local project holds its history in `.flow/`. It needs only the CLI, enough free space for the saved history, and a case-sensitive filesystem. The tested platform is Linux x86-64. Use one writer per directory. Commands take a nonblocking lock. A second Flow process that needs the lock exits with retry guidance. Avoid editing the same files with other programs during a checkout.
+
+## Record the first change
+
+Run `flow init` in a new or existing directory. It creates the local store and an empty revision, with a workspace named `default` targeting the local branch `main`. It leaves existing files untouched. To bring in Git commits, use [Git import](git.md) instead. A repository name after `init` selects the separate server workflow.
+
+```sh
+mkdir notes
+cd notes
+flow init
+printf 'A first draft\n' > draft.txt
+flow status
+flow diff
+flow save 'Start the draft'
+flow submit
+flow history
+```
+
+`save` records all additions, modifications and deletions in the current workspace. Check the status before saving. Start with a literal path per line in `.flowignore` to exclude new generated files. Git ignore rules do not apply. New `.env` and `.env.*` files other than `.env.example` are skipped. Previously tracked files remain tracked. A save does not require a staging area. Set `FLOW_AUTHOR` to a name or a Git-style name and email to override the local username. Local authorship is a label, without identity verification.
+
+`submit` integrates the current saved revision into its local target branch. It leaves any other workspace unchanged. Both operations work with no network, and a saved revision is safe to inspect or reopen before submission. Use `flow show HEAD draft.txt` for the current saved version or supply a complete revision ID or branch name.
+
+## Split a task and integrate
+
+```sh
+flow start "Edit the title"
+printf 'Release notes\n' > draft.txt
+flow save 'Give the document a title'
+flow submit
+flow switch default
+flow sync
+```
+
+A workspace names one saved head. Switching replaces clean tracked files in the same directory. A new task inherits unsubmitted work unless a branch is specified. Once the work is integrated a new task starts at the target. Use `flow branch trial` followed by `flow start "Run a trial" --branch trial` for an independent branch. Use `flow merge trial` in your original workspace to integrate the trial locally before submitting.
+
+Flow reconciles both sides against their most recent common revision. It keeps both parents when the histories have diverged. Incompatible changes stop the operation. Run `flow conflicts`, then inspect `flow conflicts --path draft.txt --side ours` and `--side theirs`. Start from the target with `flow start "Resolve title" --branch main`. Reapply the intended changes there, save, and submit. The old workspace and its revisions remain available.
+
+`flow undo` records a compensating save relative to the first parent. `flow restore REV` loads the specified tree into clean working files for inspection and a later save. Both require a clean directory. For damaged metadata, deleted workspaces, and independent backups, follow the [recovery guide](recovery.md).
+
+## Connect one workspace to a shared Flow server
+
+The link exchanges snapshots. Local history, operation logs and other workspaces stay local. Configure the trusted server URL and a token with repository write access in the environment. Keep remote credentials out of the project. For a new server project use `flow connect notes --create` with bootstrap privileges. For an existing project use the following sequence from a clean local workspace.
+
+```sh
+flow connect notes --branch main
+flow sync --server
+# Edit and test files here
+flow save 'Update the introduction'
+flow submit --server
+flow disconnect
+```
+
+- One side must initially be empty or both saved trees must match. For an empty local project, pull the server snapshot before publishing. The link applies to the workspace active at connection time. Switch back to it for remote operations.
+- Plain `save`, `submit`, `status` and `sync` keep working offline. The two commands with `--server` require network access. Local branch integration and server publication are distinct. Run plain `flow submit` if the local target should also advance.
+- A pull verifies the server content and merges the incoming snapshot against the previous shared snapshot. A changed tree becomes a local revision. Overlaps that cannot merge safely leave saved work intact. Use `flow conflicts` to inspect both sides. For a manual resolution, save a version matching the server at the conflicting paths, pull again, then reapply the chosen edits from the earlier revision.
+- Publishing saves the difference in a server workspace and requests integration against the exact last synchronized branch head. A stale target requires another pull. Review gates and blocked paths still apply. Administrators review from an ordinary server checkout. After approval, pull again. Each distinct proposal retains a server workspace for retries and inspection, including rejected changes. Administrators can remove these when no longer needed.
+- Servers currently represent regular file bytes only. Flow refuses to exchange executable files or symlinks through this link. Use [Git export](git.md) or [Flow backups](recovery.md) to preserve them. Server visibility applies as soon as data is uploaded, before integration.
+- The link stores the server address, branch, workspace and synchronization information locally. Tokens are read from the environment. Disconnecting removes only this link. Backups omit it, so a restored copy starts offline.
+
+## Persistence and limitations
+
+The embedded Rust store uses immutable, compressed objects. A BLAKE3 digest of the original bytes identifies each object. A revision contains metadata, parents and a reference to its snapshot. Snapshots are sorted maps of paths, digests and file modes, split into reusable chunks. Reading history can skip the file maps. The service and local store share validation and merge primitives but have different storage formats.
+
+An operation records the previous operation, branch heads, workspaces and the active workspace. Flow syncs newly written data before atomically replacing the current operation pointer. A failed write may leave unreferenced objects. Backups protect all stored objects, including unreferenced ones. A working-directory replacement is a separate filesystem operation. If interrupted, inspect `.flow/recovery-*` before resuming. Never share a writable metadata directory between untrusted projects.
+
+On Linux, status and diff can reuse checksummed hints for files whose identity, size, mode and timestamps still match. Saves and checkout safety checks re-read contents. Files may be up to 128 MiB, with an aggregate snapshot metadata limit of 256 MiB. Regular file bytes, owner-executable intent and safe relative symlink targets are versioned. Ownership, other permission bits, hard-link identity, extended attributes, empty directories and special files are outside the model. There is no automatic packing or garbage collection. Read the [measurements](../benchmarks/OFFLINE.md) before moving a large tree.
