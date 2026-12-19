@@ -1,6 +1,7 @@
 //! Single-writer, offline CLI. Commits, refs and operation history are owned
 //! by flow-local. Working files are never the only copy of a saved revision.
 use crate::{
+    monitor, monitored,
     reconcile::{self, changed, ResultHead},
     working, Cli, Command, FileOutput, WorkspaceCommand,
 };
@@ -89,18 +90,24 @@ enum Scan {
 
 // Explicitly restored files stay visible even if a later ignore rule would
 // hide them. This hint never supplies content, only previously tracked names.
+fn restored(store: &Store) -> Result<Option<String>> {
+    Ok(cached::<(String, String, String)>(store, "restored.json")?
+        .filter(|(name, head, _)| {
+            name == &store.state.active && head == &store.state.workspaces[name].head
+        })
+        .map(|(_, _, rev)| rev))
+}
+
 fn scan(store: &Store, old: &Tree, mode: Scan) -> Result<Tree> {
     let collect = |tracked: &Tree| match mode {
         Scan::Inspect => working::inspect(store, tracked),
         Scan::Verify => working::scan(store, tracked, false),
         Scan::Save => working::scan(store, tracked, true),
     };
-    if let Some((name, head, rev)) = cached::<(String, String, String)>(store, "restored.json")? {
-        if name == store.state.active && head == store.state.workspaces[&name].head {
-            let mut tracked = store.revision(&rev)?.tree;
-            tracked.extend(old.clone());
-            return collect(&tracked);
-        }
+    if let Some(rev) = restored(store)? {
+        let mut tracked = store.revision(&rev)?.tree;
+        tracked.extend(old.clone());
+        return collect(&tracked);
     }
     collect(old)
 }
@@ -198,23 +205,102 @@ fn show_file(
     }
 }
 
-fn kind(old: &Tree, new: &Tree, path: &str) -> &'static str {
-    if !old.contains_key(path) {
+fn kind(before: Option<&flow_local::Entry>, after: Option<&flow_local::Entry>) -> &'static str {
+    if before.is_none() {
         "added"
-    } else if !new.contains_key(path) {
+    } else if after.is_none() {
         "deleted"
     } else {
         "modified"
     }
 }
 
+// A restored snapshot can opt ignored names back in, so it must use the
+// complete scanner. Verification before checkout never calls this helper.
+fn delta(
+    store: &Store,
+    old: &Tree,
+    ticket: Option<&monitor::Ticket>,
+    save: bool,
+) -> Result<Option<monitored::Changes>> {
+    let Some(paths) = ticket.and_then(|t| t.paths.as_deref()) else {
+        return Ok(None);
+    };
+    if restored(store)?.is_some() {
+        return Ok(None);
+    }
+    monitored::changes(store, old, paths, save)
+}
+
+fn inspect(store: &Store, old: &Tree) -> Result<monitored::Changes> {
+    let ticket = monitor::begin(store);
+    let (changes, fast) = if let Some(changes) = delta(store, old, ticket.as_ref(), false)? {
+        (changes, true)
+    } else {
+        let files = scan(store, old, Scan::Inspect)?;
+        let changes = changed(old, &files)
+            .into_iter()
+            .map(|path| (path.to_owned(), files.get(path).cloned()))
+            .collect();
+        (changes, false)
+    };
+    if let Some(ticket) = ticket {
+        ticket.finish(
+            store,
+            fast,
+            changes.iter().map(|change| change.0.clone()).collect(),
+        );
+    }
+    Ok(changes)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn warm_monitor(store: &Store) -> Result<()> {
+    let current = &store.state.workspaces[&store.state.active];
+    inspect(store, &store.revision(&current.head)?.tree)?;
+    Ok(())
+}
+
+fn save(store: &mut Store, ws: &Workspace, active: &str, message: &str) -> Result<String> {
+    let mut tree = store.revision(&ws.head)?.tree;
+    let ticket = monitor::begin(store);
+    let (id, fast) = store.save_transaction(&format!("Save {active}: {message}"), |store| {
+        let fast = if let Some(changes) = delta(store, &tree, ticket.as_ref(), true)? {
+            ensure!(
+                !changes.is_empty(),
+                "No local edits to save. Run 'flow status'."
+            );
+            for (path, entry) in changes {
+                if let Some(entry) = entry {
+                    tree.insert(path, entry);
+                } else {
+                    tree.remove(&path);
+                }
+            }
+            true
+        } else {
+            let files = scan(store, &tree, Scan::Save)?;
+            ensure!(files != tree, "No local edits to save. Run 'flow status'.");
+            tree = files;
+            false
+        };
+        let id = reconcile::record(store, vec![ws.head.clone()], tree, message)?;
+        store.state.workspaces.get_mut(active).unwrap().head = id.clone();
+        Ok((id, fast))
+    })?;
+    if let Some(ticket) = ticket {
+        ticket.finish(store, fast, Vec::new());
+    }
+    Ok(id)
+}
+
 fn diff(cli: &Cli, store: &Store, old: &Tree) -> Result<()> {
-    let new = scan(store, old, Scan::Inspect)?;
     let mut out = String::new();
     let mut rows = Vec::new();
-    for path in changed(old, &new) {
+    for (path, entry) in inspect(store, old)? {
+        let path = path.as_str();
         let before = old.get(path);
-        let after = new.get(path);
+        let after = entry.as_ref();
         let left = before
             .map(|e| store.blob(&e.hash))
             .transpose()?
@@ -232,7 +318,7 @@ fn diff(cli: &Cli, store: &Store, old: &Tree) -> Result<()> {
             }
             _ => "Binary or large file\n".into(),
         };
-        let action = kind(old, &new, path);
+        let action = kind(before, after);
         out.push_str(&format!(
             "{action}  {path}  {:06o} -> {:06o}\n{patch}",
             before.map_or(0, |e| e.mode),
@@ -276,7 +362,7 @@ pub(crate) fn report_conflict(store: &Store, list: Vec<Conflict>) -> Result<anyh
 
 fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree) -> Result<()> {
     let target = &store.state.branches[&ws.branch];
-    let files = scan(store, old, Scan::Inspect)?;
+    let changes = inspect(store, old)?;
     let list = conflicts(store)?;
     let phase = if !list.is_empty() {
         "conflict"
@@ -291,8 +377,8 @@ fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree) -> Result<()> {
         ws.head, ws.branch
     );
     let mut edits = Vec::new();
-    for path in changed(old, &files) {
-        let change = kind(old, &files, path);
+    for (path, after) in changes {
+        let change = kind(old.get(&path), after.as_ref());
         text.push_str(&format!("\n  {change}  {path}"));
         edits.push(json!({"path":path,"kind":change}));
     }
@@ -358,7 +444,9 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
     let old = || Ok::<_, anyhow::Error>(store.revision(&ws.head)?.tree);
 
     match &cli.command {
-        Init { .. } | Open { .. } | Import { .. } | Recover { .. } => unreachable!(),
+        Init { .. } | Open { .. } | Import { .. } | Recover { .. } | Monitor { .. } => {
+            unreachable!()
+        }
         Pack => {
             // Check the entire reference graph before reclaiming any storage.
             crate::safety::doctor(store)?;
@@ -453,12 +541,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
             cli.print(json!({"commit":metadata(&id,&rev),"changes":patch}), human)
         }
         Save { message } => {
-            let tree = old()?;
-            let files = scan(store, &tree, Scan::Save)?;
-            ensure!(files != tree, "No local edits to save. Run 'flow status'.");
-            let id = reconcile::record(store, vec![ws.head], files, message)?;
-            store.state.workspaces.get_mut(&active).unwrap().head = id.clone();
-            store.persist(&format!("Save {active}: {message}"))?;
+            let id = save(store, &ws, &active, message)?;
             cli.print(
                 json!({"id":id}),
                 format!(

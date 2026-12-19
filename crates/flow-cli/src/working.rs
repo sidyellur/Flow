@@ -145,7 +145,24 @@ fn limited_file(file: &Path, size: u64) -> Result<impl Read> {
         "{} exceeds 128 MiB. Move it or ignore it if untracked.",
         file.display()
     );
-    Ok(File::open(file)?.take(MAX_BLOB_BYTES as u64 + 1))
+    // Enumeration and open are separate operations. A leaf replaced with a
+    // symlink or FIFO in between must neither redirect nor block the reader.
+    #[cfg(target_os = "linux")]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags =
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let handle = File::from(open(file, flags, Mode::empty())?);
+        ensure!(
+            handle.metadata()?.is_file(),
+            "expected a regular file at {}",
+            file.display()
+        );
+        handle
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = File::open(file)?;
+    Ok(file.take(MAX_BLOB_BYTES as u64 + 1))
 }
 
 fn content(file: &Path, path: &str, kind: u32, size: u64) -> Result<Vec<u8>> {
@@ -164,7 +181,7 @@ fn content(file: &Path, path: &str, kind: u32, size: u64) -> Result<Vec<u8>> {
 
 // A parent directory may have changed during enumeration. Do not follow
 // a replacement symlink when opening a cache miss or producing a diff.
-fn locate(root: &Path, path: &str) -> Result<(PathBuf, fs::Metadata)> {
+pub(super) fn checked_path(root: &Path, path: &str) -> Result<PathBuf> {
     valid(path)?;
     let mut file = root.to_path_buf();
     let mut parts = path.split('/').peekable();
@@ -177,6 +194,11 @@ fn locate(root: &Path, path: &str) -> Result<(PathBuf, fs::Metadata)> {
             );
         }
     }
+    Ok(file)
+}
+
+fn locate(root: &Path, path: &str) -> Result<(PathBuf, fs::Metadata)> {
+    let file = checked_path(root, path)?;
     let metadata = fs::symlink_metadata(&file)?;
     Ok((file, metadata))
 }
@@ -186,15 +208,20 @@ pub fn read(root: &Path, path: &str) -> Result<Vec<u8>> {
     content(&file, path, mode(&metadata, path)?, metadata.len())
 }
 
-fn ignore_rules(root: &Path) -> Result<HashSet<String>> {
+pub(super) fn read_ignore(root: &Path) -> Result<Option<Vec<u8>>> {
     let file = root.join(".flowignore");
     ensure!(!file.is_symlink(), ".flowignore must be a regular file");
+    file.try_exists()?
+        .then(|| read(root, ".flowignore"))
+        .transpose()
+}
+
+pub(super) fn ignore_rules(bytes: Option<&[u8]>) -> Result<HashSet<String>> {
     let mut rules = HashSet::new();
-    if !file.try_exists()? {
-        return Ok(rules);
-    }
-    let bytes = read(root, ".flowignore")?;
-    for line in str::from_utf8(&bytes)?.lines().map(str::trim) {
+    for line in str::from_utf8(bytes.unwrap_or_default())?
+        .lines()
+        .map(str::trim)
+    {
         let rule = line.strip_suffix('/').unwrap_or(line);
         if rule.is_empty() || rule.starts_with('#') || rule == ".git" {
             continue;
@@ -205,7 +232,14 @@ fn ignore_rules(root: &Path) -> Result<HashSet<String>> {
     Ok(rules)
 }
 
-fn tracked_below(path: &str, tracked: &Tree) -> bool {
+pub(super) fn ignored(path: &str, name: &str, rules: &HashSet<String>) -> bool {
+    path != ".flowignore"
+        && (name == ".env"
+            || (name.starts_with(".env.") && name != ".env.example")
+            || rules.contains(path))
+}
+
+pub(super) fn tracked_below(path: &str, tracked: &Tree) -> bool {
     let prefix = format!("{path}/");
     tracked
         .range(prefix.clone()..)
@@ -215,7 +249,7 @@ fn tracked_below(path: &str, tracked: &Tree) -> bool {
 
 // Bound pending memory and defer only *new* objects. Most incremental
 // saves do not pay for worker startup. A single large blob stays serial.
-const BATCH_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const BATCH_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Default)]
 struct Batch {
     blobs: Vec<(String, Vec<u8>)>,
@@ -323,7 +357,10 @@ mod hints {
     impl Cache {
         pub fn open(root: &Path, count: usize, save: bool) -> Option<Self> {
             // Bound input and memory use independently of cache file contents.
-            if count > 524288 || (count == 0 && !save) {
+            if std::env::var_os("FLOW_NO_MONITOR").is_some()
+                || count > 524288
+                || (count == 0 && !save)
+            {
                 return None;
             }
             let dir = root.join(".flow");
@@ -452,11 +489,7 @@ impl Walk<'_> {
         let mut path = String::with_capacity(prefix.len() + name.len() + 1);
         path.push_str(prefix);
         path.push_str(name);
-        let ignored = path != ".flowignore"
-            && (ignored_parent
-                || name == ".env"
-                || (name.starts_with(".env.") && name != ".env.example")
-                || self.rules.contains(&path));
+        let ignored = ignored_parent || ignored(&path, name, &self.rules);
         if item.file_type()?.is_dir() {
             if ignored && !tracked_below(&path, self.tracked) {
                 return Ok(());
@@ -556,11 +589,84 @@ pub fn inspect(store: &Store, tracked: &Tree) -> Result<Tree> {
     collect(store, tracked, Purpose::Inspect)
 }
 
+// Shared handling of full-scan cache misses and monitored dirty files.
+// Inspection never writes objects. Saving rechecks metadata before enqueueing
+// bytes and deduplicates new content across the whole scan.
+pub(super) struct Scanner<'a> {
+    store: &'a Store,
+    tracked: &'a Tree,
+    save: bool,
+    links: Links,
+    batch: Batch,
+    added: HashSet<String>,
+}
+
+impl<'a> Scanner<'a> {
+    pub(super) fn new(store: &'a Store, tracked: &'a Tree, save: bool) -> Self {
+        Self {
+            store,
+            tracked,
+            save,
+            links: Links::new(),
+            batch: Batch::default(),
+            added: HashSet::new(),
+        }
+    }
+
+    pub(super) fn entry(
+        &mut self,
+        path: &str,
+        file: &Path,
+        metadata: &fs::Metadata,
+    ) -> Result<Entry> {
+        let mode = mode(metadata, path)?;
+        let hash = if self.save || mode == SYMLINK || metadata.len() <= 65536 {
+            let bytes = content(file, path, mode, metadata.len())?;
+            #[cfg(target_os = "linux")]
+            if self.save {
+                ensure!(
+                    hints::fields(metadata) == hints::fields(&fs::symlink_metadata(file)?),
+                    "{path} changed while saving. Retry after the edit finishes."
+                );
+            }
+            if mode == SYMLINK {
+                self.links
+                    .insert(path.to_owned(), String::from_utf8(bytes.clone())?);
+            }
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            if self.save
+                && self
+                    .tracked
+                    .get(path)
+                    .is_none_or(|entry| entry.hash != hash)
+                && self.added.insert(hash.clone())
+            {
+                self.batch.push(self.store, &hash, bytes)?;
+            }
+            hash
+        } else {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(limited_file(file, metadata.len())?)?;
+            ensure!(
+                hasher.count() <= MAX_BLOB_BYTES as u64,
+                "{path} exceeds 128 MiB"
+            );
+            hasher.finalize().to_hex().to_string()
+        };
+        Ok(Entry { mode, hash })
+    }
+
+    pub(super) fn finish(mut self, files: &Tree) -> Result<()> {
+        check_links(Some(&self.store.root), files, &self.links)?;
+        self.batch.flush(self.store)
+    }
+}
+
 fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
     let save = matches!(purpose, Purpose::Save);
     let walk = Walk {
         tracked,
-        rules: ignore_rules(&store.root)?,
+        rules: ignore_rules(read_ignore(&store.root)?.as_deref())?,
         #[cfg(target_os = "linux")]
         cache: if matches!(purpose, Purpose::Verify) {
             None
@@ -569,60 +675,24 @@ fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
         },
     };
     let mut inventory = walk.inventory(&store.root)?;
-    let mut links = Links::new();
-    let mut batch = Batch::default();
-    let mut added = HashSet::new();
+    let mut scanner = Scanner::new(store, tracked, save);
     #[cfg(target_os = "linux")]
     let reused = inventory.keys.len();
     for path in inventory.pending {
         let (file, metadata) = locate(&store.root, &path)?;
-        let mode = mode(&metadata, &path)?;
-        let hash = if save || mode == SYMLINK || metadata.len() <= 65536 {
-            let bytes = content(&file, &path, mode, metadata.len())?;
-            #[cfg(target_os = "linux")]
-            if save {
-                ensure!(
-                    hints::fields(&metadata) == hints::fields(&fs::symlink_metadata(&file)?),
-                    "{path} changed while saving. Retry after the edit finishes."
-                );
-            }
-            if mode == SYMLINK {
-                links.insert(path.clone(), String::from_utf8(bytes.clone())?);
-            }
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            if save
-                && tracked.get(&path).is_none_or(|entry| entry.hash != hash)
-                && added.insert(hash.clone())
-            {
-                batch.push(store, &hash, bytes)?;
-            }
-            hash
-        } else {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_reader(limited_file(&file, metadata.len())?)?;
-            ensure!(
-                hasher.count() <= MAX_BLOB_BYTES as u64,
-                "{path} exceeds 128 MiB"
-            );
-            hasher.finalize().to_hex().to_string()
-        };
+        let entry = scanner.entry(&path, &file, &metadata)?;
         #[cfg(target_os = "linux")]
         if let Some(cache) = &walk.cache {
-            if save
-                || tracked
-                    .get(&path)
-                    .is_some_and(|e| e.mode == mode && e.hash == hash)
-            {
-                if let Some(key) = cache.key(&path, &metadata, &hash) {
+            if save || tracked.get(&path) == Some(&entry) {
+                if let Some(key) = cache.key(&path, &metadata, &entry.hash) {
                     inventory.keys.push(key);
                 }
             }
         }
-        inventory.files.push((path, Entry { mode, hash }));
+        inventory.files.push((path, entry));
     }
     let files = inventory.files.into_iter().collect();
-    check_links(Some(&store.root), &files, &links)?;
-    batch.flush(store)?;
+    scanner.finish(&files)?;
     #[cfg(target_os = "linux")]
     if let Some(cache) = walk.cache {
         if inventory.keys.len() > reused && files.len() <= 524288 {
@@ -892,6 +962,24 @@ mod tests {
         let changed = scan(&store, &saved, true).unwrap();
         assert_eq!(changed, scan(&store, &saved, false).unwrap());
         assert_eq!(store.blob(&changed["d4/f31"].hash).unwrap(), b"edited");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn regular_file_open_refuses_replacement_links_and_pipes() {
+        use rustix::fs::{mkfifoat, Mode, CWD};
+        let (dir, store) = project();
+        let path = dir.path().join("item");
+        fs::write(&path, "plain file").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(store.root.join(".flow/HEAD"), &path).unwrap();
+        assert!(limited_file(&path, metadata.len()).is_err());
+        fs::remove_file(&path).unwrap();
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        // Keep the test bounded even if an implementation omits O_NONBLOCK.
+        let _peer = File::options().read(true).write(true).open(&path).unwrap();
+        assert!(limited_file(&path, metadata.len()).is_err());
     }
 
     #[test]
