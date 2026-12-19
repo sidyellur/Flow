@@ -60,7 +60,7 @@ fn resolve(store: &Store, spec: &str) -> Result<String> {
     bail!("Unknown branch or revision. Use 'flow history' for the complete ID.")
 }
 
-fn cache<T: serde::Serialize>(store: &Store, name: &str, data: &T) -> Result<()> {
+pub(crate) fn cache<T: serde::Serialize>(store: &Store, name: &str, data: &T) -> Result<()> {
     let dir = store.root.join(".flow");
     let mut tmp = NamedTempFile::new_in(&dir)?;
     tmp.write_all(&serde_json::to_vec(data)?)?;
@@ -69,7 +69,10 @@ fn cache<T: serde::Serialize>(store: &Store, name: &str, data: &T) -> Result<()>
     Ok(())
 }
 
-fn cached<T: serde::de::DeserializeOwned>(store: &Store, name: &str) -> Result<Option<T>> {
+pub(crate) fn cached<T: serde::de::DeserializeOwned>(
+    store: &Store,
+    name: &str,
+) -> Result<Option<T>> {
     let path = store.root.join(".flow").join(name);
     ensure!(!path.is_symlink(), "Unexpected link at .flow/{name}");
     if !path.try_exists()? {
@@ -102,7 +105,7 @@ fn scan(store: &Store, old: &Tree, mode: Scan) -> Result<Tree> {
     collect(old)
 }
 
-fn require_clean(store: &Store, old: &Tree) -> Result<()> {
+pub(crate) fn require_clean(store: &Store, old: &Tree) -> Result<()> {
     if let Some(p) = changed(old, &scan(store, old, Scan::Verify)?).first() {
         bail!("Local edits at {p}. Save or move them before continuing.");
     }
@@ -253,20 +256,22 @@ fn conflicts(store: &Store) -> Result<Vec<Conflict>> {
 fn integrate(store: &Store, ours: &str, theirs: &str, submitting: bool) -> Result<String> {
     match reconcile::merge(store, ours, theirs, submitting)? {
         ResultHead::Ready(id) => Ok(id),
-        ResultHead::Conflicts(list) => {
-            cache(store, "conflicts.json", &(store.head(), &list))?;
-            Err(flow_client::ApiError {
-                status: 409,
-                detail: flow_core::ErrorResponse {
-                    code: "conflict".into(),
-                    message: "Incompatible edits. Both saved versions are available.".into(),
-                    conflicts: list,
-                    retryable: false,
-                },
-            }
-            .into())
-        }
+        ResultHead::Conflicts(list) => Err(report_conflict(store, list)?),
     }
+}
+
+pub(crate) fn report_conflict(store: &Store, list: Vec<Conflict>) -> Result<anyhow::Error> {
+    cache(store, "conflicts.json", &(store.head(), &list))?;
+    Ok(flow_client::ApiError {
+        status: 409,
+        detail: flow_core::ErrorResponse {
+            code: "conflict".into(),
+            message: "Incompatible edits. Both saved versions are available.".into(),
+            conflicts: list,
+            retryable: false,
+        },
+    }
+    .into())
 }
 
 fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree) -> Result<()> {
@@ -303,8 +308,14 @@ fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree) -> Result<()> {
     } else if &ws.head != target {
         text.push_str("\nRun 'flow sync' to bring in target edits.");
     }
+    let connection = crate::shared::description(store)?;
+    if let Some(info) = &connection {
+        text.push_str(&format!(
+            "\nServer link: {info}. Use 'flow sync --server' or 'flow submit --server' explicitly."
+        ));
+    }
     cli.print(
-        json!({"mode":"local","status":phase,"workspace":ws_value(name,ws),"target_head":target,
+        json!({"mode":"local","connection":connection,"status":phase,"workspace":ws_value(name,ws),"target_head":target,
         "local_changes":edits,"conflicts":list}),
         text,
     )
@@ -481,7 +492,16 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
                 format!("Saved compensating revision {id}. Run 'flow submit' to integrate."),
             )
         }
+        Connect {
+            repo,
+            branch,
+            create,
+        } => crate::shared::link(cli, store, repo, branch, *create),
+        Disconnect => crate::shared::unlink(cli, store),
+        Sync { server: true } => crate::shared::exchange(cli, store, false),
+        Submit { server: true, .. } => crate::shared::exchange(cli, store, true),
         Submit {
+            server: false,
             target,
             expected_target,
             key,
@@ -508,7 +528,7 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
                 &ws.head,
             )
         }
-        Sync | Merge { .. } => {
+        Sync { server: false } | Merge { .. } => {
             let source = match &cli.command {
                 Merge { source } => resolve(store, source)?,
                 _ => branch_head(&ws.branch)?,

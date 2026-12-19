@@ -107,7 +107,7 @@ fn conflict(path: &str, kind: &str, base: &Tree, ours: &Tree, theirs: &Tree) -> 
     }
 }
 
-fn merge_trees(
+pub(crate) fn merge_trees(
     store: &Store,
     base: &Tree,
     ours: &Tree,

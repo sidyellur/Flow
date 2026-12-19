@@ -4,6 +4,7 @@ mod local;
 mod offline;
 mod reconcile;
 mod safety;
+mod shared;
 mod tree;
 mod working;
 
@@ -69,6 +70,17 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Link this local workspace to a named server repository.
+    Connect {
+        repo: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// Create the remote repository first (requires server administrator).
+        #[arg(long)]
+        create: bool,
+    },
+    /// Remove the local server link. Leaves both repositories intact.
+    Disconnect,
     /// Open an existing project. The directory defaults to ./REPO.
     Open {
         repo: String,
@@ -91,6 +103,9 @@ enum Command {
     Save { message: String },
     /// Integrate saved work into its target, subject to checks and review.
     Submit {
+        /// Publish this saved snapshot to the connected server.
+        #[arg(long, conflicts_with_all=["key","target","expected_target"])]
+        server: bool,
         #[arg(long)]
         target: Option<String>,
         /// Use a caller-supplied retry key for this submission.
@@ -115,7 +130,11 @@ enum Command {
         path: Option<String>,
     },
     /// Merge the latest target into this workspace.
-    Sync,
+    Sync {
+        /// Pull the connected server branch into this local workspace.
+        #[arg(long)]
+        server: bool,
+    },
     /// Display conflicts from the last failed integration or sync.
     Conflicts {
         /// Inspect one competing file. Omit to list all conflicts.
@@ -398,6 +417,8 @@ impl Cli {
 
         match &self.command {
             Init { .. } | Open { .. } | Import { .. } | Recover { .. } => unreachable!(),
+            Sync {server:true} | Submit {server:true,..} => bail!("Already using a server checkout. Omit --server."),
+            Connect {..} | Disconnect => bail!("Connections are managed from local repositories. This checkout already uses a server."),
             Export { .. } | Backup { .. } | Doctor | Timeline { .. }
             | Workspace {action:WorkspaceCommand::Recover { .. }} =>
                 bail!("This command requires a local Flow repository. For shared server backups use scripts/backup.sh."),
@@ -440,6 +461,7 @@ impl Cli {
                 )
             }
             Submit {
+                server: _,
                 target,
                 key,
                 expected_target,
@@ -539,7 +561,7 @@ impl Cli {
                 );
                 self.print(details, human)
             }
-            Sync | Merge { .. } => {
+            Sync {..} | Merge { .. } => {
                 local.clean()?;
                 let source = match &self.command {
                     Merge { source } if Uuid::parse_str(source).is_ok() => source.clone(),
