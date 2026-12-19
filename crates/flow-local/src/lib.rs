@@ -560,21 +560,27 @@ impl Store {
             self.check_links("revisions", rev.parents.iter())?;
             self.check_links("blobs", rev.tree.values().map(|e| &e.hash).chain(&rev.git))
         };
-        // Checking a path's spelling and checking its object's presence
-        // are independent. Complete both checks before storing new metadata.
-        if rev.tree.len() >= 2048 {
-            std::thread::scope(|scope| -> Result<()> {
-                let worker =
+        // Encoding, validation and checking object references are independent.
+        // Wait for both checks before publishing any snapshot data.
+        let snapshot = if rev.tree.len() >= 2048 {
+            std::thread::scope(|scope| -> Result<_> {
+                let validation =
                     std::thread::Builder::new().spawn_scoped(scope, || validate_revision(rev))?;
-                links()?;
-                worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("revision check failed"))?
-            })?;
+                let references = std::thread::Builder::new().spawn_scoped(scope, links)?;
+                self.write_tree(&rev.tree, || {
+                    validation
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("revision check failed"))??;
+                    references
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("link check failed"))?
+                })
+            })?
         } else {
             validate_revision(rev)?;
             links()?;
-        }
+            self.write_tree(&rev.tree, || Ok(()))?
+        };
         let header = Header {
             format: FORMAT,
             parents: rev.parents.clone(),
@@ -582,7 +588,7 @@ impl Store {
             timestamp: rev.timestamp,
             message: rev.message.clone(),
             git: rev.git.clone(),
-            snapshot: self.write_tree(&rev.tree)?,
+            snapshot,
         };
         self.put_object("revisions", &serde_json::to_vec(&header)?)
     }
@@ -590,8 +596,10 @@ impl Store {
     // Boundaries depend on paths rather than positions or file contents.
     // An edit changes one chunk. Adding or removing a file usually changes one
     // or two chunks without shifting the entire remainder of the manifest.
-    fn write_tree(&self, tree: &Tree) -> Result<Snapshot> {
+    fn write_tree(&self, tree: &Tree, checks: impl FnOnce() -> Result<()>) -> Result<Snapshot> {
         let verified = std::mem::take(&mut *self.verified_chunks.lock().unwrap());
+        let mut checks = Some(checks);
+        let mut deferred = Vec::new();
         let mut ids = Vec::new();
         let mut chunk = Vec::new();
         let mut total = 0;
@@ -608,13 +616,26 @@ impl Store {
                     "snapshot exceeds metadata limits"
                 );
                 let digest = blake3::hash(&bytes).to_hex();
-                if verified.contains(digest.as_str()) {
-                    ids.push(digest.to_string());
-                } else {
-                    ids.push(self.put_blob(&bytes)?);
+                if !verified.contains(digest.as_str()) {
+                    // Bound the extra memory while checks run, even for an import.
+                    if checks.is_some() && total <= CHUNK_BYTES {
+                        deferred.push(bytes);
+                    } else {
+                        if let Some(wait) = checks.take() {
+                            wait()?;
+                        }
+                        self.put_blob(&bytes)?;
+                    }
                 }
+                ids.push(digest.to_string());
                 chunk.clear();
             }
+        }
+        if let Some(wait) = checks {
+            wait()?;
+        }
+        for bytes in deferred {
+            self.put_blob(&bytes)?;
         }
         // Confirm that every reused chunk still has storage before
         // publishing a reference, just as we do for unchanged file IDs.
@@ -963,6 +984,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_parallel_checks_do_not_publish_snapshot_chunks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::init(dir.path())?;
+        let mut rev = db.revision(&db.state.branches["main"])?;
+        let entry = Entry {
+            hash: db.put_blob(b"data")?,
+            mode: REGULAR,
+        };
+        rev.tree = (0..4096)
+            .map(|i| (format!("item-{i:05}"), entry.clone()))
+            .collect();
+        let seed = db.put_revision(&rev)?;
+        let before = db.objects("blobs")?;
+        for missing in [false, true] {
+            let mut changed = db.revision(&seed)?;
+            if missing {
+                changed.tree.get_mut("item-00001").unwrap().hash = "f".repeat(64);
+            } else {
+                changed.tree.insert("../bad".into(), entry.clone());
+            }
+            assert!(db.put_revision(&changed).is_err());
+            assert_eq!(db.objects("blobs")?, before);
+        }
+        assert_eq!(db.revision(&seed)?, rev);
+        Ok(())
+    }
+
+    #[test]
     fn parallel_snapshot_reads_reject_interleaved_and_missing_chunks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Store::init(dir.path())?;
@@ -973,7 +1022,7 @@ mod tests {
         let tree: Tree = (0..9000)
             .map(|i| (format!("src/file-{i:05}"), entry.clone()))
             .collect();
-        let Snapshot::Index(index) = db.write_tree(&tree)? else {
+        let Snapshot::Index(index) = db.write_tree(&tree, || Ok(()))? else {
             panic!("expected chunked snapshot");
         };
         assert_eq!(db.read_tree(Snapshot::Index(index.clone()))?, tree);
@@ -998,7 +1047,7 @@ mod tests {
         assert!(db.read_tree(Snapshot::Index(bad)).is_err());
         // A cached ID alone must never let a save publish a missing chunk.
         fs::remove_file(db.path("blobs", &ids[0], false)?)?;
-        assert!(db.write_tree(&tree).is_err());
+        assert!(db.write_tree(&tree, || Ok(())).is_err());
         assert!(db.read_tree(Snapshot::Index(index)).is_err());
         Ok(())
     }
