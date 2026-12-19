@@ -193,13 +193,35 @@ enum WorkspaceCommand {
     },
 }
 
+// Imported metadata, server messages and subprocess errors can all include
+// terminal controls. Preserve layout in human output and leave JSON intact.
+fn terminal_text(value: impl std::fmt::Display) -> String {
+    value
+        .to_string()
+        .replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "�")
+}
+
+fn diagnostic(message: impl std::fmt::Display) {
+    // Losing the error stream should not turn a failure into a panic.
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+// Only suppress broken pipes from writing stdout. A failed network request
+// or a closed pipe to a Git subprocess must still fail the command.
+fn write_stdout(emit: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<()> {
+    let mut sink = io::BufWriter::new(io::stdout().lock());
+    match emit(&mut sink).and_then(|()| sink.flush()) {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() && env::args_os().any(|a| a == "--json") => {
-            eprintln!(
-                "{}",
-                json!({"code":"usage","message":err.to_string(),"retryable":false,"conflicts":[]})
+            diagnostic(
+                json!({"code":"usage","message":err.to_string(),"retryable":false,"conflicts":[]}),
             );
             return ExitCode::from(2);
         }
@@ -211,16 +233,16 @@ fn main() -> ExitCode {
             let detail = api.map(|a| json!(a.detail)).unwrap_or_else(|| json!({
                 "code":"local_error","message":format!("{err:#}"),"retryable":false,"conflicts":[]
             }));
-            eprintln!("{detail}");
+            diagnostic(detail);
         } else {
-            eprintln!("flow: {err:#}");
+            diagnostic(terminal_text(format_args!("flow: {err:#}")));
             if let Some(api) = api {
                 if !api.detail.conflicts.is_empty() {
-                    eprintln!("Run 'flow conflicts' to inspect the saved versions.");
+                    diagnostic("Run 'flow conflicts' to inspect the saved versions.");
                 } else if api.detail.code == "stale_head" {
-                    eprintln!("Run 'flow status' and reconcile with the latest revision.");
+                    diagnostic("Run 'flow status' and reconcile with the latest revision.");
                 } else if api.detail.retryable {
-                    eprintln!("Retry the same request.");
+                    diagnostic("Retry the same request.");
                 }
             }
         }
@@ -277,27 +299,14 @@ struct FileOutput<'a> {
 
 impl Cli {
     fn print(&self, data: impl serde::Serialize, human: impl std::fmt::Display) -> Result<()> {
-        if self.json {
-            let mut sink = io::BufWriter::new(io::stdout().lock());
-            serde_json::to_writer(&mut sink, &data)?;
-            writeln!(sink)?;
-            sink.flush()?;
-        } else {
-            // Treat commit messages and author names from imported projects as data.
-            let safe: String = human
-                .to_string()
-                .chars()
-                .map(|c| {
-                    if c.is_control() && !matches!(c, '\n' | '\t') {
-                        '�'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            println!("{safe}");
-        }
-        Ok(())
+        write_stdout(|sink| {
+            if self.json {
+                serde_json::to_writer(&mut *sink, &data)?;
+                writeln!(sink)
+            } else {
+                writeln!(sink, "{}", terminal_text(human))
+            }
+        })
     }
 
     fn opened(
@@ -557,8 +566,7 @@ impl Cli {
                         "",
                     )
                 } else {
-                    io::stdout().write_all(&content)?;
-                    Ok(())
+                    write_stdout(|out| out.write_all(&content))
                 }
             }
             Show {
@@ -648,8 +656,7 @@ impl Cli {
                         "",
                     )
                 } else {
-                    io::stdout().write_all(&content)?;
-                    Ok(())
+                    write_stdout(|out| out.write_all(&content))
                 }
             }
             Conflicts { .. } => {

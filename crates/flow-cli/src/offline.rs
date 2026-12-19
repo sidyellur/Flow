@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashSet, VecDeque},
     env, fs,
-    io::{self, Write},
+    io::Write,
     path::PathBuf,
 };
 use tempfile::NamedTempFile;
@@ -200,8 +200,7 @@ fn show_file(
             "",
         )
     } else {
-        io::stdout().write_all(&bytes)?;
-        Ok(())
+        crate::write_stdout(|out| out.write_all(&bytes))
     }
 }
 
@@ -412,12 +411,13 @@ fn status(cli: &Cli, store: &Store, ws: &Workspace, old: &Tree) -> Result<()> {
 pub fn auto_backup(cli: &Cli, store: Result<&Store>) {
     if let Err(e) = store.and_then(crate::safety::auto_backup) {
         if cli.json {
-            eprintln!(
-                "{}",
-                json!({"code":"backup_warning","message":format!("Changes saved, automatic backup failed. {e:#}"),"retryable":false})
+            crate::diagnostic(
+                json!({"code":"backup_warning","message":format!("Changes saved, automatic backup failed. {e:#}"),"retryable":false}),
             );
         } else {
-            eprintln!("Flow saved the operation. Automatic backup failed. {e:#}\nRun 'flow backup PATH' to back up manually.");
+            crate::diagnostic(crate::terminal_text(format_args!(
+                "Flow saved the operation. Automatic backup failed. {e:#}\nRun 'flow backup PATH' to back up manually."
+            )));
         }
     }
 }
