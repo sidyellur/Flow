@@ -58,7 +58,7 @@ enum Command {
     },
     /// Check local history, object integrity and workspace references.
     Doctor,
-    /// Verify local history and compact stored blobs without moving any revision.
+    /// Verify and compact local history without changing working files or branch tips.
     Pack,
     /// Save a verified archive of local history outside the working copy.
     Backup { destination: PathBuf },

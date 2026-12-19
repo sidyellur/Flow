@@ -277,19 +277,15 @@ pub fn backup(store: &Store, destination: &Path) -> Result<Report> {
     out.write_all(MAGIC)?;
     out.write_all(store.head().as_bytes())?;
     for (kind, mut ids) in KINDS.into_iter().zip(inventory) {
-        if kind == "blobs" {
-            store.order_for_backup(&mut ids)?;
-        }
+        store.order_objects_for_backup(kind, &mut ids)?;
         let base = store.root.join(".flow").join(kind);
         out.write_all(&(ids.len() as u64).to_le_bytes())?;
         for id in ids {
             out.write_all(id.as_bytes())?;
-            if kind == "blobs" {
-                if let Some(frame) = store.archive_blob(&id)? {
-                    out.write_all(&(frame.len() as u64).to_le_bytes())?;
-                    out.write_all(&frame)?;
-                    continue;
-                }
+            if let Some(frame) = store.archive_object(kind, &id)? {
+                out.write_all(&(frame.len() as u64).to_le_bytes())?;
+                out.write_all(&frame)?;
+                continue;
             }
             let mut source = File::open(base.join(&id[..2]).join(&id))?;
             let size = source.metadata()?.len();

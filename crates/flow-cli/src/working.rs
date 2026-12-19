@@ -304,7 +304,7 @@ mod hints {
         if len < 32 || !len.is_multiple_of(32) || len > limit as u64 {
             return None;
         }
-        let mut bytes = Vec::with_capacity(len as usize);
+        let mut bytes = Vec::with_capacity(len as usize + 1);
         File::open(path)
             .ok()?
             .take(len + 1)
@@ -390,10 +390,10 @@ mod hints {
                 return None;
             }
             let mut hash = blake3::Hasher::new();
-            for n in fields(meta) {
-                hash.update(&n.to_le_bytes());
-            }
-            hash.update(id.as_bytes()).update(path.as_bytes());
+            let stat = fields(meta).map(u64::to_le_bytes);
+            hash.update(stat.as_flattened())
+                .update(id.as_bytes())
+                .update(path.as_bytes());
             Some(*hash.finalize().as_bytes())
         }
 
@@ -422,7 +422,18 @@ struct Inventory {
     files: Vec<(String, Entry)>,
     pending: Vec<String>,
     #[cfg(target_os = "linux")]
-    keys: Vec<u8>,
+    keys: Vec<[u8; 32]>,
+}
+
+impl Inventory {
+    fn with_capacity(entries: usize) -> Self {
+        Self {
+            files: Vec::with_capacity(entries),
+            pending: Vec::new(),
+            #[cfg(target_os = "linux")]
+            keys: Vec::with_capacity(entries),
+        }
+    }
 }
 
 impl Walk<'_> {
@@ -472,7 +483,7 @@ impl Walk<'_> {
             if let Some((entry, key)) = cache.probe(&path, &item.metadata()?, self.tracked) {
                 // This path has already passed validation in the saved tree.
                 out.files.push((path, entry.clone()));
-                out.keys.extend_from_slice(&key);
+                out.keys.push(key);
                 return Ok(());
             }
         }
@@ -481,9 +492,11 @@ impl Walk<'_> {
     }
 
     fn inventory(&self, root: &Path) -> Result<Inventory> {
-        let mut out = Inventory::default();
+        // Bound initial allocations even for very large or mostly deleted trees.
+        let entries = self.tracked.len().min(65_536);
         let items = fs::read_dir(root)?;
-        if self.tracked.len() < 512 {
+        if entries < 512 {
+            let mut out = Inventory::with_capacity(entries);
             for item in items {
                 self.visit(&item?, "", false, &mut out)?;
             }
@@ -494,16 +507,21 @@ impl Walk<'_> {
         // does not affect snapshots, which are sorted by path at the end.
         let items = items.collect::<std::io::Result<Vec<_>>>()?;
         let next = AtomicUsize::new(0);
-        thread::scope(|scope| -> Result<()> {
-            let run = || -> Result<Inventory> {
-                let mut local = Inventory::default();
+        thread::scope(|scope| -> Result<Inventory> {
+            let run = |capacity| -> Result<Inventory> {
+                let mut local = Inventory::with_capacity(capacity);
                 while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
                     self.visit(item, "", false, &mut local)?;
                 }
+                // The final tree builder can merge a handful of ordered runs.
+                local.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 Ok(local)
             };
-            let workers: Vec<_> = (1..4.min(items.len())).map(|_| scope.spawn(run)).collect();
-            out = run()?;
+            let threads = items.len().clamp(1, 4);
+            let workers: Vec<_> = (1..threads)
+                .map(|_| scope.spawn(move || run(entries.div_ceil(threads))))
+                .collect();
+            let mut out = run(entries)?;
             for job in workers {
                 let mut part = job
                     .join()
@@ -513,9 +531,8 @@ impl Walk<'_> {
                 #[cfg(target_os = "linux")]
                 out.keys.append(&mut part.keys);
             }
-            Ok(())
-        })?;
-        Ok(out)
+            Ok(out)
+        })
     }
 }
 
@@ -597,7 +614,7 @@ fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
                     .is_some_and(|e| e.mode == mode && e.hash == hash)
             {
                 if let Some(key) = cache.key(&path, &metadata, &hash) {
-                    inventory.keys.extend_from_slice(&key);
+                    inventory.keys.push(key);
                 }
             }
         }
@@ -609,7 +626,7 @@ fn collect(store: &Store, tracked: &Tree, purpose: Purpose) -> Result<Tree> {
     #[cfg(target_os = "linux")]
     if let Some(cache) = walk.cache {
         if inventory.keys.len() > reused && files.len() <= 524288 {
-            let _ = cache.finish(&store.root, &inventory.keys);
+            let _ = cache.finish(&store.root, inventory.keys.as_flattened());
         }
     }
     Ok(files)

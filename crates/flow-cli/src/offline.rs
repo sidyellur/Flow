@@ -362,10 +362,10 @@ fn dispatch(cli: &Cli, store: &mut Store) -> Result<()> {
         Pack => {
             // Check the entire reference graph before reclaiming any storage.
             crate::safety::doctor(store)?;
-            let packed = store.pack()?;
+            let [packed, revisions, operations] = store.pack_all()?;
             cli.print(
-                json!({"packed":packed}),
-                format!("Compacted local storage. {packed} new blobs packed."),
+                json!({"packed":packed, "revisions":revisions,"operations":operations}),
+                format!("Compacted local storage. Packed {packed} new blobs, {revisions} revisions and {operations} operations.")
             )
         }
         Doctor => {

@@ -26,6 +26,10 @@ Compare the two doctor reports. Inspect representative historical files with `fl
 
 Backups never replace an existing file. Recovery requires a **new directory name**, even if an existing directory is empty. Both commands require a writable parent directory. Recovery also works from outside a repository when the original `.flow/HEAD` is corrupt or the entire project has been lost. On failure keep the original and the archive, and retry with a new destination after correcting the error.
 
+## Packed and loose repositories
+
+The same backup command handles packed, loose and mixed storage. Flow checks each physical copy, including overlapping packs left by an interrupted cleanup. A backup contains each distinct object once, with the same IDs as the original. Recovery writes individual objects, so plan enough space for the expanded copy. Run `flow pack` on a verified recovery to compact it again. Backups remain compatible with Flow 0.2, which needs a fresh, loose copy to access the contents of a packed project.
+
 ## Understand and recover workspace changes
 
 `flow history` follows revision ancestry. The **operation timeline** follows repository actions, including moves of workspace and branch heads. Run `flow timeline --limit 20` to see recent actions, newest first. For automation, `flow timeline --json` includes each operation ID, its previous ID, a Unix timestamp in seconds, a message, and the list of removed workspaces.

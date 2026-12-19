@@ -9,6 +9,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -96,6 +100,9 @@ mod pack;
 
 pub struct Store {
     packs: pack::Packs,
+    // At most one snapshot, verified under the current repository lock.
+    // Used only to avoid decompressing identical chunks again on save.
+    verified_chunks: Mutex<BTreeSet<String>>,
     pub root: PathBuf,
     pub state: State,
     meta: PathBuf,
@@ -260,6 +267,7 @@ impl Store {
             meta,
             _lock: guard,
             packs: Default::default(),
+            verified_chunks: Default::default(),
             head: String::new(),
             state: State {
                 active: "default".into(),
@@ -306,6 +314,7 @@ impl Store {
             meta,
             _lock: guard,
             packs: Default::default(),
+            verified_chunks: Default::default(),
             head: String::new(),
             state: State {
                 active: String::new(),
@@ -367,11 +376,7 @@ impl Store {
     fn check_links<'a>(&self, kind: &str, ids: impl Iterator<Item = &'a String>) -> Result<()> {
         let root = self.kind_dir(kind)?;
         let mut previous = None;
-        let loose = if kind == "blobs" {
-            self.unpacked_ids(ids)?
-        } else {
-            ids.collect()
-        };
+        let loose = self.unpacked_ids(kind, ids)?;
         for id in loose {
             validate_hash(id)?;
             let shard = &id[..2];
@@ -386,11 +391,9 @@ impl Store {
 
     pub fn objects(&self, kind: &str) -> Result<Vec<String>> {
         let mut ids = self.loose_objects(kind)?;
-        if kind == "blobs" {
-            ids.extend(self.packed_ids()?);
-            ids.sort_unstable();
-            ids.dedup();
-        }
+        ids.extend(self.packed_ids(kind)?);
+        ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
     }
 
@@ -425,30 +428,25 @@ impl Store {
     }
 
     fn read_object(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
-        self.read_limited(kind, id, limit(kind))
-    }
-
-    fn read_limited(&self, kind: &str, id: &str, max: usize) -> Result<Vec<u8>> {
-        if kind != "blobs" {
-            return self.read_loose(kind, id, max);
-        }
         validate_hash(id)?;
-        // Snapshot chunks are normally loose. Inspecting a new snapshot
-        // should not load the entire catalog of historical packed blobs.
-        if max < MAX_BLOB_BYTES {
-            return match self.read_loose(kind, id, max) {
-                Err(e)
-                    if e.downcast_ref::<io::Error>()
-                        .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
-                {
-                    self.packed_blob(id, max)?.ok_or(e)
-                }
-                result => result,
-            };
-        }
-        match self.packed_blob(id, max)? {
+        let max = limit(kind);
+        match self.packed_object(kind, id, max)? {
             Some(bytes) => Ok(bytes),
             None => self.read_loose(kind, id, max),
+        }
+    }
+
+    // Snapshot chunks are normally loose. Inspecting a new snapshot
+    // should not load the entire catalog of historical packed blobs.
+    fn read_snapshot(&self, id: &str, max: usize) -> Result<Vec<u8>> {
+        match self.read_loose("blobs", id, max) {
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+            {
+                self.packed_object("blobs", id, max)?.ok_or(e)
+            }
+            result => result,
         }
     }
 
@@ -473,7 +471,7 @@ impl Store {
             "{kind} object exceeds size limit"
         );
         let id = blake3::hash(bytes).to_hex().to_string();
-        if kind == "blobs" && self.packed_blob(&id, limit(kind))?.is_some() {
+        if self.packed_object(kind, &id, limit(kind))?.is_some() {
             return Ok(id);
         }
         let path = self.path(kind, &id, true)?;
@@ -504,9 +502,9 @@ impl Store {
 
     /// Maintain the original portable backup format even when a source
     /// blob shares a zstd frame with other files in a local pack.
-    pub fn archive_blob(&self, id: &str) -> Result<Option<Vec<u8>>> {
+    pub fn archive_object(&self, kind: &str, id: &str) -> Result<Option<Vec<u8>>> {
         validate_hash(id)?;
-        self.packed_blob(id, MAX_BLOB_BYTES)?
+        self.packed_object(kind, id, limit(kind))?
             .map(|data| Ok(zstd::bulk::compress(&data, 3)?))
             .transpose()
     }
@@ -538,6 +536,7 @@ impl Store {
     // An edit changes one chunk. Adding or removing a file usually changes one
     // or two chunks without shifting the entire remainder of the manifest.
     fn write_tree(&self, tree: &Tree) -> Result<Snapshot> {
+        let verified = std::mem::take(&mut *self.verified_chunks.lock().unwrap());
         let mut ids = Vec::new();
         let mut chunk = Vec::new();
         let mut total = 0;
@@ -553,10 +552,18 @@ impl Store {
                     bytes.len() <= CHUNK_BYTES && total <= MAX_METADATA && ids.len() < MAX_CHUNKS,
                     "snapshot exceeds metadata limits"
                 );
-                ids.push(self.put_blob(&bytes)?);
+                let digest = blake3::hash(&bytes).to_hex();
+                if verified.contains(digest.as_str()) {
+                    ids.push(digest.to_string());
+                } else {
+                    ids.push(self.put_blob(&bytes)?);
+                }
                 chunk.clear();
             }
         }
+        // Confirm that every reused chunk still has storage before
+        // publishing a reference, just as we do for unchanged file IDs.
+        self.check_links("blobs", ids.iter().filter(|id| verified.contains(*id)))?;
         Ok(match ids.len() {
             0 => Snapshot::Empty,
             1 => Snapshot::Single(ids.pop().unwrap()),
@@ -570,7 +577,7 @@ impl Store {
             Snapshot::Single(id) => vec![id],
             Snapshot::Index(id) => {
                 let ids: Vec<String> =
-                    serde_json::from_slice(&self.read_limited("blobs", &id, INDEX_BYTES)?)?;
+                    serde_json::from_slice(&self.read_snapshot(&id, INDEX_BYTES)?)?;
                 ensure!(
                     (2..=MAX_CHUNKS).contains(&ids.len()),
                     "invalid snapshot chunk count"
@@ -578,18 +585,47 @@ impl Store {
                 ids
             }
         };
-        let mut entries: Vec<(String, Entry)> = Vec::new();
-        let mut budget = MAX_METADATA;
-        for id in ids {
-            let bytes = self.read_limited("blobs", &id, CHUNK_BYTES.min(budget))?;
-            budget -= bytes.len();
-            let chunk: Vec<(String, Entry)> = serde_json::from_slice(&bytes)?;
-            ensure!(
-                (1..=CHUNK_ENTRIES).contains(&chunk.len()),
-                "invalid snapshot chunk"
-            );
-            entries.extend(chunk);
-        }
+        // Independent chunks can be decoded in parallel. Charge against
+        // one shared limit *before* allocating entries, even for a corrupt
+        // index. Group contiguous slices to preserve global path order.
+        let used = AtomicUsize::new(0);
+        let decode = |group: &[String]| -> Result<Vec<(String, Entry)>> {
+            let mut entries = Vec::new();
+            for id in group {
+                let remaining = MAX_METADATA.saturating_sub(used.load(Ordering::Relaxed));
+                let bytes = self.read_snapshot(id, CHUNK_BYTES.min(remaining))?;
+                ensure!(
+                    used.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len() <= MAX_METADATA,
+                    "snapshot exceeds metadata limits"
+                );
+                let chunk: Vec<(String, Entry)> = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    (1..=CHUNK_ENTRIES).contains(&chunk.len()),
+                    "invalid snapshot chunk"
+                );
+                entries.extend(chunk);
+            }
+            Ok(entries)
+        };
+        let entries = if ids.len() < 8 {
+            decode(&ids)?
+        } else {
+            std::thread::scope(|scope| -> Result<_> {
+                let mut groups = ids.chunks(ids.len().div_ceil(4));
+                let first = groups.next().unwrap();
+                let jobs: Vec<_> = groups
+                    .map(|group| scope.spawn(move || decode(group)))
+                    .collect();
+                let mut entries = decode(first)?;
+                for job in jobs {
+                    entries.extend(
+                        job.join()
+                            .map_err(|_| anyhow::anyhow!("snapshot reader failed"))??,
+                    );
+                }
+                Ok(entries)
+            })?
+        };
         // Reject duplicates before the map can silently coalesce them.
         // Bulk construction avoids one tree traversal per sorted path.
         ensure!(
@@ -598,6 +634,7 @@ impl Store {
         );
         let tree = entries.into_iter().collect();
         validate_tree(&tree)?;
+        *self.verified_chunks.lock().unwrap() = ids.into_iter().collect();
         Ok(tree)
     }
 
@@ -850,6 +887,35 @@ mod tests {
         rev.tree.clear();
         assert_eq!(db.summary(&second)?, rev);
         assert_eq!(db.revision(&first)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_snapshot_reads_reject_interleaved_and_missing_chunks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::init(dir.path())?;
+        let entry = Entry {
+            hash: db.put_blob(b"content")?,
+            mode: REGULAR,
+        };
+        let tree: Tree = (0..9000)
+            .map(|i| (format!("src/file-{i:05}"), entry.clone()))
+            .collect();
+        let Snapshot::Index(index) = db.write_tree(&tree)? else {
+            panic!("expected chunked snapshot");
+        };
+        assert_eq!(db.read_tree(Snapshot::Index(index.clone()))?, tree);
+        let mut ids: Vec<String> = serde_json::from_slice(&db.blob(&index)?)?;
+        assert!(ids.len() >= 9);
+        // Misorder entire groups to check the boundary between workers.
+        let width = ids.len().div_ceil(4);
+        ids.rotate_left(width);
+        let bad = db.put_blob(&serde_json::to_vec(&ids)?)?;
+        assert!(db.read_tree(Snapshot::Index(bad)).is_err());
+        // A cached ID alone must never let a save publish a missing chunk.
+        fs::remove_file(db.path("blobs", &ids[0], false)?)?;
+        assert!(db.write_tree(&tree).is_err());
+        assert!(db.read_tree(Snapshot::Index(index)).is_err());
         Ok(())
     }
 
