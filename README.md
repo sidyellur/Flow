@@ -2,6 +2,8 @@
 
 **Version control built for people and AI agents working on the same code at the same time.**
 
+## Why Flow
+
 Git assumes a few people who each copy the whole repository and merge now and then. With dozens of agents working in parallel, that becomes a clone per agent and a constant cycle of fetch, rebase and retry. Flow builds the coordination into the tool:
 
 - **Save without stepping on anyone.** Each person or agent works in an isolated workspace. `flow save` records an immutable revision there and never moves the shared branch.
