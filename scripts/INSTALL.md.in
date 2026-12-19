@@ -1,0 +1,43 @@
+# Flow V1 release candidate for Linux x86-64
+
+Run this build on Linux x86-64 with glibc 2.34 or newer and libgcc. Keep your existing version history and backups during evaluation. You do not need Rust or Git to use the included binaries.
+
+## Start a private server
+
+Install Docker with Compose v2 and OpenSSL. From the extracted directory, run the following in one terminal. Compose packages the included server binary, downloads Debian and PostgreSQL images if needed, and starts the HTTP service on loopback. The credentials file is generated once per deployment.
+
+```sh
+sh scripts/setup.sh
+export FLOW_TOKEN="$(sed -n 's/^FLOW_TOKEN=//p' .env)"
+export FLOW_URL=http://127.0.0.1:3000
+export PATH="$PWD/bin:$PATH"
+docker compose up --build -d --wait
+flow --help
+```
+
+Keep `.env` private. In a new terminal repeat the three exports. Use the same deployment directory and project name to access the same Docker volumes. On a disposable server, run `python3 scripts/smoke.py` to check a fresh repository and read a historical binary. The optional HTTP example in `examples/agent.py` uses Python 3.10+.
+
+```sh
+# Create the project outside the deployment directory.
+mkdir -p "$HOME/flow-projects"
+cd "$HOME/flow-projects"
+flow init notes
+cd notes
+flow start "First note"
+printf 'Hello, Flow!\n' > note.txt
+flow status
+flow save "Add a note"
+flow submit
+```
+
+Return to the extracted directory to run `docker compose stop` or `docker compose up -d --wait`. Save the administrator token in a secret manager. Back up both persistent volumes before depending on the server. See [backup and restore](README.md#back-up-and-restore) and [known limits](docs/architecture.md#deployment-limits).
+
+## Use an existing deployment
+
+Set `FLOW_URL` to the trusted server URL and provide a scoped credential through `FLOW_TOKEN`. Use TLS outside loopback. Add the extracted `bin/` directory to your PATH. Run `flow open REPO` to create a working copy as a writer. Readers can use the [HTTP API](docs/protocol.md).
+
+## Run the server without Docker
+
+Provide an empty PostgreSQL 17 database in `DATABASE_URL`, a strong administrator token in `FLOW_TOKEN`, and a private durable object directory in `FLOW_DATA`. Run `bin/flow-server` in its own terminal. Migrations are embedded. The default listen address is `127.0.0.1:3000`. Back up both PostgreSQL and the object directory while writes are paused.
+
+The [README](README.md) includes source-build instructions and the command reference. This archive uses a prebuilt server Dockerfile. The Rust source and tests are included for reference. See the [source repository](https://github.com/sidyellur/Flow) for the complete development workflow and release scripts.

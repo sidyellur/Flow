@@ -134,6 +134,10 @@ Restore **only a trusted archive** into a separate, empty Compose project. Use t
 
 Record the recovery project name and verify branch tips, historical revisions, and representative binary and text file contents before directing clients to the new server. Keep the original deployment intact until verification succeeds. See [index recovery and cleanup](docs/data-model.md#rebuilding-and-cleanup).
 
+## Build a portable release
+
+On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-v1-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
+
 ## Development and verification
 
 ```sh
