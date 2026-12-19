@@ -1,6 +1,6 @@
 # Comparing Flow and Git
 
-For a single developer with a full working copy, see [local benchmarks](OFFLINE.md). The local test includes automatic packing, separate manual maintenance and disk usage. It requires no server or credentials.
+For a single developer with a full working copy, see [filesystem monitoring](MONITOR.md) for everyday edits and [the earlier local comparison](OFFLINE.md) for automatic packing, separate manual maintenance and disk usage. Local tests require no server or credentials.
 
 The [server results](RESULTS.md) and instructions below cover many independent assignments sharing a starting revision. These workloads exercise small, sparse edits and a single integration target. They exclude compilation, tests, model inference, bulk checkouts and remote hosting.
 

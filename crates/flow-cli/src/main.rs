@@ -1,6 +1,8 @@
 //! Human and machine interfaces share the same authenticated client and state.
 mod bridge;
 mod local;
+mod monitor;
+mod monitored;
 mod offline;
 mod reconcile;
 mod safety;
@@ -55,6 +57,11 @@ enum Command {
     Export {
         #[arg(long, value_name = "DEST")]
         git: PathBuf,
+    },
+    /// Manage optional Linux file monitoring in a local checkout.
+    Monitor {
+        #[command(subcommand)]
+        action: monitor::Action,
     },
     /// Check local history, object integrity and workspace references.
     Doctor,
@@ -336,6 +343,11 @@ impl Cli {
     fn run(&self) -> Result<()> {
         use Command::*;
         match &self.command {
+            Monitor { action } => {
+                let root =
+                    offline::find()?.context("File monitoring requires a local Flow checkout.")?;
+                return monitor::command(self, &root, action);
+            }
             Recover {
                 archive,
                 destination,
@@ -418,7 +430,7 @@ impl Cli {
         };
 
         match &self.command {
-            Init { .. } | Open { .. } | Import { .. } | Recover { .. } => unreachable!(),
+            Init { .. } | Open { .. } | Import { .. } | Recover { .. } | Monitor { .. } => unreachable!(),
             Sync {server:true} | Submit {server:true,..} => bail!("Already using a server checkout. Omit --server."),
             Connect {..} | Disconnect => bail!("Connections are managed from local repositories. This checkout already uses a server."),
             Export { .. } | Backup { .. } | Doctor | Pack | Timeline { .. }
