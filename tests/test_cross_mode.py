@@ -40,6 +40,8 @@ SCENARIOS = {
     "new directory vs new file": ({"k": b"k\n"}, {"d/x": b"child\n"}, {"d": b"file\n"}),
     "file becomes directory, other side untouched": (
         {"f": b"1\n", "k": b"k\n"}, {"f": None, "f/x": b"x\n"}, {"k": b"K\n"}),
+    "file becomes directory, other side edits": (
+        {"f": b"1\n", "k": b"k\n"}, {"f": None, "f/x": b"x\n"}, {"f": b"2\n"}),
     "sibling add and delete": ({"d/x": b"x\n", "d/z": b"z\n"}, {"d/x": None}, {"d/y": b"y\n"}),
     "directory emptied vs add inside": ({"d/x": b"x\n", "k": b"k\n"}, {"d/x": None}, {"d/y": b"y\n"}),
     "binary both changed": ({"b": b"\0\1base"}, {"b": b"\0\1aaaa"}, {"b": b"\0\1bbbb"}),
@@ -60,7 +62,6 @@ SCENARIOS = {
     "nested directories": (
         {"a/b/c/d": b"1\n", "a/b/e": b"2\n"}, {"a/b/c/d": b"A\n"}, {"a/b/e": b"B\n"}),
 }
-FILE_BECOMES_DIRECTORY = ({"f": b"1\n", "k": b"k\n"}, {"f": None, "f/x": b"x\n"}, {"f": b"2\n"})
 
 
 class CrossMode(unittest.TestCase):
@@ -150,13 +151,6 @@ class CrossMode(unittest.TestCase):
             with self.subTest(name):
                 self.compare(scenario)
 
-    # Known differences, tracked in https://github.com/sidyellur/Flow/issues/4.
-    # Both modes reject these. Remove the marker once the reports match.
-
-    @unittest.expectedFailure
-    def test_file_replaced_by_directory_reports_the_same_conflicts(self):
-        self.compare(FILE_BECOMES_DIRECTORY)
-
     def criss_cross(self, root):
         (root / "k").write_bytes(b"base\n")
         self.flow(root, "save", "base")
@@ -175,23 +169,24 @@ class CrossMode(unittest.TestCase):
         self.flow(root, "submit")
         self.flow(root, "switch", "wx")
         self.flow(root, "submit")
+        # Identical trees join. Diverge again so that no single base is safe.
+        (root / "x").write_bytes(b"2\n")
+        self.flow(root, "save", "x again")
+        self.flow(root, "switch", "wy")
+        (root / "y").write_bytes(b"2\n")
+        self.flow(root, "save", "y again")
+        self.flow(root, "submit")
+        self.flow(root, "switch", "wx")
         return self.flow(root, "merge", "y", success=False)[1]["code"]
 
-    def both_criss_cross(self):
+    def test_criss_cross_history_is_rejected_the_same_way(self):
         local = Path(tempfile.mkdtemp(dir=self.top))
         self.flow(local, "init")
         self.flow(self.top, "init", server.uid(), "shared")
-        return self.criss_cross(local), self.criss_cross(self.top / "shared")
-
-    def test_criss_cross_history_is_rejected_in_both_modes(self):
-        for code in self.both_criss_cross():
-            self.assertIn(code, ("ambiguous_base", "local_error"))
-
-    @unittest.expectedFailure
-    def test_criss_cross_history_reports_the_same_error_code(self):
-        local, shared = self.both_criss_cross()
-        self.assertEqual(local, shared)
-
+        self.assertEqual(
+            (self.criss_cross(local), self.criss_cross(self.top / "shared")),
+            ("ambiguous_base", "ambiguous_base"),
+        )
 
 if __name__ == "__main__":
     unittest.main()
