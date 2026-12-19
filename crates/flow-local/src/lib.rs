@@ -105,8 +105,11 @@ fn now() -> Result<i64> {
 }
 
 fn is_hex(id: &str) -> bool {
-    id.bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    // Fixed-size object IDs are overwhelmingly valid. Avoid branching
+    // on each digit and let the compiler check whole runs at once.
+    id.bytes().fold(true, |ok, b| {
+        ok & (b.is_ascii_digit() | (b'a'..=b'f').contains(&b))
+    })
 }
 
 pub fn validate_hash(id: &str) -> Result<()> {
@@ -124,6 +127,7 @@ fn validate_name(path: &str) -> Result<()> {
 }
 
 pub fn validate_tree(tree: &Tree) -> Result<()> {
+    let mut previous = "";
     for (path, entry) in tree {
         validate_name(path)?;
         validate_hash(&entry.hash)?;
@@ -132,11 +136,16 @@ pub fn validate_tree(tree: &Tree) -> Result<()> {
             "unsupported mode at {path}"
         );
         for (index, _) in path.match_indices('/') {
+            // A common directory prefix was checked on its first entry.
+            if previous.starts_with(&path[..=index]) {
+                continue;
+            }
             ensure!(
                 !tree.contains_key(&path[..index]),
                 "file and directory overlap at {path}"
             );
         }
+        previous = path;
     }
     Ok(())
 }
@@ -513,7 +522,7 @@ impl Store {
                 ids
             }
         };
-        let mut tree = Tree::new();
+        let mut entries: Vec<(String, Entry)> = Vec::new();
         let mut budget = MAX_METADATA;
         for id in ids {
             let bytes = self.read_limited("blobs", &id, CHUNK_BYTES.min(budget))?;
@@ -523,13 +532,15 @@ impl Store {
                 (1..=CHUNK_ENTRIES).contains(&chunk.len()),
                 "invalid snapshot chunk"
             );
-            for (path, entry) in chunk {
-                if let Some((previous, _)) = tree.last_key_value() {
-                    ensure!(previous < &path, "duplicate or out-of-order snapshot path");
-                }
-                tree.insert(path, entry);
-            }
+            entries.extend(chunk);
         }
+        // Reject duplicates before the map can silently coalesce them.
+        // Bulk construction avoids one tree traversal per sorted path.
+        ensure!(
+            entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "duplicate or out-of-order snapshot path"
+        );
+        let tree = entries.into_iter().collect();
         validate_tree(&tree)?;
         Ok(tree)
     }
@@ -872,6 +883,12 @@ mod tests {
         }
         let nested = Tree::from([("a".into(), item.clone()), ("a/b".into(), item.clone())]);
         assert!(validate_tree(&nested).is_err());
+        let nonadjacent = Tree::from([
+            ("a".into(), item.clone()),
+            ("a-".into(), item.clone()),
+            ("a/b".into(), item.clone()),
+        ]);
+        assert!(validate_tree(&nonadjacent).is_err());
         for invalid in [
             Entry {
                 hash: "A".repeat(64),
