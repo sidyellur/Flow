@@ -13,6 +13,19 @@ This is a bounded test of sparse file edits by concurrent workers on one Linux V
 
 On an existing 100,000-file fixture, **Flow used 31% less median elapsed time** across six rounds of 100 concurrent writers with a shared submission queue. Git imported the starting snapshot faster and finished sooner when the seed was included with the first round. Both systems handled intentional conflicts correctly. Performance varied markedly on this shared VM. These observations support Flow for this particular repeated, sparse workflow and do not establish a general speed advantage.
 
+### One developer with a full checkout
+
+**Git was faster for solo use.** In the [separate CLI test](results/solo.json), one person inspects, saves, and publishes a one-file change in a working directory of 1,000 files. Both clients verified every published edit and all 1,000 files after reopening. These are milliseconds across 30 edits, excluding setup. The Git remote lives on the local filesystem. Flow uses the local HTTP service and PostgreSQL.
+
+| Operation | Flow median | Git median | Flow p95 | Git p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Status | 12.5 | 4.6 | 17.6 | 9.2 |
+| Save or commit | 20.1 | 8.8 | 31.8 | 12.2 |
+| Submit or push | 15.8 | 18.8 | 22.7 | 21.4 |
+| **Combined** | **49.8** | **32.5** | **72.1** | **41.8** |
+
+The [first build](results/before/solo.json) took a median 108.8 ms. Its JSON parser read the local manifest one byte at a time. Reading the manifest in memory and buffering writes [reduced that to 59.1 ms](results/before/solo-buffered.json). The final run also streamed file hashes with an explicit size limit. Individual runs vary with host load. Flow still scans the whole selected working tree to detect changes, including before integration. These CLI changes do not affect the checkout-free multi-agent API measurements.
+
 ### Queued publication
 
 Columns show medians across six rounds unless stated otherwise. Each phase median is calculated separately, so adding them need not give the median total. Each round integrated 90 edits and rejected ten conflicting writes. All source revisions, resulting manifests, and merge ancestry passed the checks for both tools.

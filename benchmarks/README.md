@@ -2,6 +2,16 @@
 
 See [measured results](RESULTS.md) for one run. These scripts measure the cost of many independent assignments sharing a starting revision. The workloads deliberately exercise small, sparse edits and a single integration target. They do not measure compilation, tests, model inference, bulk checkouts, remote hosting, or offline use.
 
+## One developer at a terminal
+
+For a separate CLI comparison, start a disposable loopback server with an administrator token. Supply `FLOW_URL` and `FLOW_TOKEN` in the environment. Both Git and Python 3.10+ are required. From the source checkout, run the following command.
+
+```sh
+FLOW_BIN=target/release/flow python3 benchmarks/solo.py --files 1000 --edits 30
+```
+
+This creates an isolated Flow repository and a temporary Git repository with a local bare remote. The initial 1,000 unique 512-byte files and setup are outside the timed loop. Each round changes one tracked file and alternates which client runs first. Flow runs `status`, `save`, and `submit`. Git runs `status --porcelain`, `commit -am`, and `push` to its local remote. The driver checks the published bytes after every edit and reopens each final project for a full byte comparison. Times include process startup. The Flow repository remains on the server.
+
 ## Run it
 
 Use Linux, Python 3.10+ with the standard library and a recent Git (2.43 or newer recommended). Start an isolated release build of Flow with a disposable PostgreSQL database and object directory. Set `FLOW_URL` and `FLOW_TOKEN` as in the project quickstart. The HTTP client sends the bearer credential to that URL. Only use trusted destinations. Benchmark runs create new repositories and retain them for inspection. Never point the harness at production.

@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tokio::task::spawn_blocking;
 
-pub const MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
+pub use flow_core::MAX_BLOB_BYTES;
 
 /// Use a private server-owned directory on a filesystem supporting atomic hard
 /// links and fsync. No user-supplied path component ever reaches the filesystem.

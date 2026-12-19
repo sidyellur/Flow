@@ -4,6 +4,7 @@ use std::{
     collections::BTreeSet,
     env,
     fs::{self, File},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -99,10 +100,11 @@ impl Local {
             "invalid .flow metadata link. Open a clean workspace elsewhere."
         );
         let guard = lock(&meta)?;
-        let state: State = serde_json::from_reader(
-            File::open(meta.join("state.json"))
-                .context("missing .flow/state.json. Reopen the project in a new directory.")?,
-        )?;
+        // A streaming JSON parser over an unbuffered file issues one read
+        // per byte of the manifest. Parse the local snapshot in memory.
+        let bytes = fs::read(meta.join("state.json"))
+            .context("missing .flow/state.json. Reopen the project in a new directory.")?;
+        let state: State = serde_json::from_slice(&bytes)?;
         ensure!(
             state.server == server(),
             "FLOW_URL differs from this checkout. Use the original server or open a new checkout."
@@ -120,7 +122,10 @@ impl Local {
     pub fn persist(&self) -> Result<()> {
         let meta = self.root.join(".flow");
         let file = NamedTempFile::new_in(&meta)?;
-        serde_json::to_writer(file.as_file(), &self.state)?;
+        let mut output = BufWriter::new(file.as_file());
+        serde_json::to_writer(&mut output, &self.state)?;
+        output.flush()?;
+        drop(output);
         file.as_file().sync_all()?;
         file.persist(meta.join("state.json"))?;
         Ok(())

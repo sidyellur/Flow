@@ -2,18 +2,35 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::Path,
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use flow_core::validate_path;
+use flow_core::{validate_path, MAX_BLOB_BYTES};
 use tempfile::TempDir;
 
 pub type Manifest = BTreeMap<String, String>;
 
 pub fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
+}
+
+// Hash directly from the file. A large build product in a working tree
+// must not require an equally large allocation just to run status.
+fn file_digest(file: &Path, path: &str) -> Result<String> {
+    let mut hash = blake3::Hasher::new();
+    let size_limit = MAX_BLOB_BYTES as u64;
+    let file = fs::File::open(file).with_context(|| format!("opening {path}"))?;
+    let advice = || {
+        format!(
+        "{path} exceeds 128 MiB. Move it outside the checkout or add it to .flowignore if untracked."
+    )
+    };
+    ensure!(file.metadata()?.len() <= size_limit, advice());
+    hash.update_reader(file.take(size_limit + 1))?;
+    ensure!(hash.count() <= size_limit, advice());
+    Ok(hash.finalize().to_hex().to_string())
 }
 
 pub fn selected(path: &str, sparse: &[String]) -> bool {
@@ -107,8 +124,8 @@ fn visit(
                 selected(&path, sparse),
                 "{path} is outside your sparse selection. Move it before continuing."
             );
-            let bytes = fs::read(entry.path())?;
-            files.insert(path, digest(&bytes));
+            let id = file_digest(&entry.path(), &path)?;
+            files.insert(path, id);
         }
     }
     Ok(())
@@ -281,6 +298,21 @@ mod tests {
         fs::write(dir.path().join("a"), b"original").unwrap();
         let old = scan(dir.path(), &[], &Manifest::new()).unwrap();
         (dir, old)
+    }
+
+    #[test]
+    fn oversized_build_output_stops_the_scan_until_ignored() {
+        let (dir, old) = sample();
+        fs::File::create(dir.path().join("build.bin"))
+            .unwrap()
+            .set_len(MAX_BLOB_BYTES as u64 + 1)
+            .unwrap();
+        let err = scan(dir.path(), &[], &old).unwrap_err();
+        assert!(err.to_string().contains("build.bin exceeds 128 MiB"));
+        fs::write(dir.path().join(".flowignore"), "build.bin\n").unwrap();
+        let files = scan(dir.path(), &[], &old).unwrap();
+        assert_eq!(files["a"], old["a"]);
+        assert!(!files.contains_key("build.bin"));
     }
 
     #[test]
