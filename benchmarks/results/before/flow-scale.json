@@ -1,0 +1,33 @@
+{
+  "repo": "scale-c084acdd04994ed5abe917405678593e",
+  "verified": true,
+  "changesets": 10000,
+  "file_edits": 100000,
+  "sequential_saves": {
+    "median_ms": 3.568,
+    "p95_ms": 8.964,
+    "total_s": 46.6482
+  },
+  "history_growth_bytes": {
+    "objects_allocated": 1732608,
+    "pg_database_size": 30605312
+  },
+  "binary_bytes": 104857600,
+  "binary_save_s": 0.9039,
+  "binary_read_verify_s": 0.464,
+  "binary_growth_bytes": {
+    "objects_allocated": 104865792,
+    "pg_database_size": 0
+  },
+  "workspaces_created": 1000,
+  "workspace_creation": {
+    "elapsed_s": 0.44688,
+    "ops_s": 2237.75,
+    "median_ms": 40.192,
+    "p95_ms": 82.432
+  },
+  "workspace_growth_bytes": {
+    "objects_allocated": 0,
+    "pg_database_size": 622592
+  }
+}

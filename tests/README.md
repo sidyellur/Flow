@@ -16,3 +16,7 @@ python3 -m unittest discover -s tests -v
 With `FLOW_SERVER` set, the suite starts a server on an ephemeral loopback port and stops it on exit. The restart test abruptly kills that child during a partial request, then checks the previous state, historical content, and idempotency after restart. Keep the same database and object directory together across restarts.
 
 For an existing **test** deployment, unset `FLOW_SERVER` and set `FLOW_URL`, `FLOW_TOKEN`, and `FLOW_BIN`. The restart check is skipped in this mode. With either setup the suite covers sparse CLI edits, local recovery, concurrent saves and integrations, idempotency, conflicts, repository boundaries, review and path policy, and index rebuilding. It exercises correctness on small workloads. Use the separate benchmarks for performance comparisons.
+
+## Repository round trip
+
+To check the repository itself, set `FLOW_URL` and `FLOW_TOKEN` to an isolated local test deployment. Run `python3 tests/source_roundtrip.py` from this Git checkout with Git, tar, and a built CLI available. This copies all committed files at HEAD into a **new** repository on the configured Flow server and compares every path and byte after reopening. It leaves that test repository on the server. No Git history, permissions, or uncommitted files are imported.

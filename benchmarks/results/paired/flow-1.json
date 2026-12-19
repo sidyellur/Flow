@@ -1,0 +1,91 @@
+{
+  "system": "flow",
+  "files": 100000,
+  "agents": 100,
+  "submit_workers": 1,
+  "unique_seed_blobs": 1000,
+  "rounds": [
+    {
+      "round": 1,
+      "open_and_read": {
+        "elapsed_s": 0.08343,
+        "ops_s": 1198.63,
+        "median_ms": 53.102,
+        "p95_ms": 76.377
+      },
+      "save": {
+        "elapsed_s": 0.19028,
+        "ops_s": 525.54,
+        "median_ms": 138.814,
+        "p95_ms": 182.82
+      },
+      "submit": {
+        "elapsed_s": 0.51714,
+        "ops_s": 193.37,
+        "median_ms": 5.034,
+        "p95_ms": 6.174
+      },
+      "phase_total_s": 0.79085,
+      "integrated_per_s": 113.8,
+      "integrated": 90,
+      "conflicts": 10,
+      "retries": 0,
+      "http_body_bytes": 122210,
+      "http_requests": 500,
+      "allocated_open_delta_bytes": {
+        "objects_allocated": 0,
+        "pg_database_size": 8192
+      },
+      "allocated_total_delta_bytes": {
+        "objects_allocated": 425984,
+        "pg_database_size": 2129920
+      },
+      "verified": true
+    },
+    {
+      "round": 2,
+      "open_and_read": {
+        "elapsed_s": 0.07568,
+        "ops_s": 1321.32,
+        "median_ms": 49.905,
+        "p95_ms": 69.159
+      },
+      "save": {
+        "elapsed_s": 0.16348,
+        "ops_s": 611.69,
+        "median_ms": 116.717,
+        "p95_ms": 154.415
+      },
+      "submit": {
+        "elapsed_s": 0.58558,
+        "ops_s": 170.77,
+        "median_ms": 5.538,
+        "p95_ms": 7.646
+      },
+      "phase_total_s": 0.82474,
+      "integrated_per_s": 109.13,
+      "integrated": 90,
+      "conflicts": 10,
+      "retries": 0,
+      "http_body_bytes": 122210,
+      "http_requests": 500,
+      "allocated_open_delta_bytes": {
+        "objects_allocated": 0,
+        "pg_database_size": 8192
+      },
+      "allocated_total_delta_bytes": {
+        "objects_allocated": 409600,
+        "pg_database_size": 1744896
+      },
+      "verified": true
+    }
+  ],
+  "repo": "bench-c96aa9cc7a194fc1aa96a8cfe8077e36",
+  "seed_s": 1.73,
+  "seed_upload_workers": 8,
+  "seed_upload_s": 0.7402,
+  "seed_disk_bytes": {
+    "objects_allocated": 165068800,
+    "pg_database_size": 73823923
+  }
+}
