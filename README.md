@@ -2,6 +2,64 @@
 
 **Version control built for people and AI agents working on the same code at the same time.**
 
+## Quickstart
+
+### Install with Homebrew
+
+[Homebrew](https://brew.sh) installs the CLI on **Linux x86-64** (glibc 2.35+) and **Apple silicon Macs** (experimental). It verifies the prebuilt CLI, so you can skip the manual checkout and Rust toolchain.
+
+```sh
+brew tap sidyellur/flow https://github.com/sidyellur/Flow
+brew install sidyellur/flow/flow-vcs
+flow-vcs --version
+```
+
+Use **`flow-vcs`** for version control. The version output starts with `flow`. Homebrew’s `brew install flow` installs Meta’s JavaScript type checker. Both tools can coexist.
+
+[Other installation options](#other-installation-options) · [Upgrade](docs/homebrew.md#upgrade) · [Uninstall](docs/homebrew.md#remove) · [Full Homebrew guide](docs/homebrew.md)
+
+### Try Flow
+
+Start outside any existing checkout in a [case-sensitive directory](docs/local.md#choose-a-working-directory). On macOS, use Disk Utility to create an **APFS (Case-sensitive)** volume or disk image, then change into it (for example, `cd /Volumes/FlowWork`). Homebrew can stay on your startup volume. Only Linux supports `flow-vcs monitor`.
+
+This example creates a disposable local project. You can run it offline without Git, a server, a database or credentials. If you installed from a release archive or Cargo, use `flow` in place of `flow-vcs`.
+
+```sh
+cd "$(mktemp -d "$PWD/flow-demo.XXXXXXXX")" || exit
+flow-vcs init
+printf 'Hello, Flow!\n' > hello.txt
+flow-vcs status
+flow-vcs save "First draft"
+flow-vcs submit
+flow-vcs history
+flow-vcs doctor
+```
+
+You should see `First draft` in the history and a verification summary from `doctor`.
+
+The rest of this guide uses `flow`. Homebrew users can substitute `flow-vcs` or enable the short name for the current shell if it’s free.
+
+```sh
+if ! command -v flow >/dev/null 2>&1; then
+  export PATH="$(brew --prefix sidyellur/flow/flow-vcs)/libexec:$PATH"
+fi
+```
+
+### Other installation options
+
+Both options install a program named `flow`. Check for an existing command with `command -v flow` first. If the name is taken, keep the executables in separate directories and use their full paths.
+
+- **Prebuilt CLI** — Download the matching `linux-x86_64` or `macos-arm64` archive and its `.sha256` file from [GitHub Releases](https://github.com/sidyellur/Flow/releases). Run `shasum -a 256 -c ARCHIVE.tar.gz.sha256` with the actual filename, then extract the archive and follow `INSTALL.md`. The macOS build has no Apple Developer ID signature or notarization. If macOS blocks it, use the source install.
+- **From source** — Install Rust 1.96 or newer with Cargo and a C compiler (on macOS, `xcode-select --install` provides the compiler). From an existing checkout use `cargo install --locked --path crates/flow-cli`. To install directly without a checkout, run the following commands.
+
+```sh
+cargo install --locked --git https://github.com/sidyellur/Flow flow-cli
+export PATH="$HOME/.cargo/bin:$PATH"
+flow --version
+```
+
+The PATH change lasts for this shell. Add the export to `~/.zshrc` or `~/.bashrc` to keep it for future sessions.
+
 ## Why Flow
 
 Git assumes a few people who each copy the whole repository and merge now and then. With dozens of agents working in parallel, that becomes a clone per agent and a constant cycle of fetch, rebase and retry. Flow builds the coordination into the tool:
@@ -23,65 +81,9 @@ main @ r1 ──────┤                                   ├── main
 | **Needs** | The `flow` binary | Flow server and PostgreSQL |
 | **History lives** | In `.flow/` inside the project | On the server |
 
-Flow is written in Rust and self-hosted. It uses its own storage and protocol, merges deterministically with no AI service, and can [import and export Git history](docs/git.md). It is experimental: keep your existing history and backups while you try it.
+Flow is written in Rust and self-hosted. It uses its own storage and protocol, merges deterministically with no AI service, and can [import and export Git history](docs/git.md).
 
 [Hybrid teams](docs/hybrid.md) · [Agent credentials and activity](docs/coordination.md) · [Multi-user benchmarks](benchmarks/HYBRID.md) · [Local guide](docs/local.md) · [Filesystem monitoring](docs/monitor.md) · [Git import and export](docs/git.md) · [Backups](docs/recovery.md) · [Server setup](#server-setup) · [Agent API](docs/protocol.md) · [Local benchmarks](benchmarks/MONITOR.md) · [Server benchmarks](benchmarks/RESULTS.md)
-
-## Quickstart
-
-Linux x86-64 is the primary platform. The macOS CLI on Apple silicon is experimental. `flow monitor` is Linux-only.
-
-**Use a case-sensitive working directory.** On most Macs the startup volume treats `A.txt` and `a.txt` as the same file. In Disk Utility, create a separate **APFS (Case-sensitive)** volume or disk image, then work there (for example, `cd /Volumes/FlowWork`). [More about the filesystem check](docs/local.md#choose-a-working-directory).
-
-### Install with Homebrew
-
-On Apple silicon macOS or Linux x86-64, run the following commands once. Homebrew manages the tap and verifies the prebuilt binary. No Rust toolchain or manual checkout is needed.
-
-```sh
-brew tap sidyellur/flow https://github.com/sidyellur/Flow
-brew install sidyellur/flow/flow-vcs
-flow-vcs --version
-```
-
-**Homebrew users should run `flow-vcs` wherever this guide says `flow`.** Homebrew’s `brew install flow` installs Meta’s JavaScript type checker. Both can coexist. To use `flow` for version control in the current shell only when the name is free, run the following command.
-
-```sh
-if ! command -v flow >/dev/null 2>&1; then
-  export PATH="$(brew --prefix sidyellur/flow/flow-vcs)/libexec:$PATH"
-fi
-```
-
-[Homebrew upgrades, removal and troubleshooting](docs/homebrew.md) · [Skip to your first project](#try-flow)
-
-### Other installation options
-
-Run `command -v flow` first. Meta’s JavaScript type checker also uses the name `flow`. If it is installed, keep the two executables in separate directories and use the full path to the one you want.
-
-- **Prebuilt CLI** — Download the matching `linux-x86_64` or `macos-arm64` archive and its `.sha256` file from [GitHub Releases](https://github.com/sidyellur/Flow/releases). Run `shasum -a 256 -c ARCHIVE.tar.gz.sha256` with the actual filename, then extract the archive and follow `INSTALL.md`. The macOS build has no Apple Developer ID signature or notarization. If macOS blocks it, use the source install.
-- **From source** — Install Rust 1.96 or newer with Cargo and a C compiler (on macOS, `xcode-select --install` provides the compiler). From an existing checkout use `cargo install --locked --path crates/flow-cli`. To install directly without a checkout, run the following commands.
-
-```sh
-cargo install --locked --git https://github.com/sidyellur/Flow flow-cli
-export PATH="$HOME/.cargo/bin:$PATH"
-flow --version
-```
-
-The PATH change lasts for this shell. Add the export to `~/.zshrc` or `~/.bashrc` to keep it for future sessions.
-
-### Try Flow
-
-Start outside any existing checkout on the chosen volume. Local use needs no server, database setup, credentials or Git installation.
-
-```sh
-cd "$(mktemp -d "$PWD/flow-demo.XXXXXXXX")" || exit
-flow init
-printf 'Hello, Flow!\n' > hello.txt
-flow status
-flow save "First draft"
-flow submit
-flow history
-flow doctor
-```
 
 **Flow 0.5.1 is experimental.** Keep your original history and independent backups while evaluating it. Both modes preserve file contents, executable bits and safe relative symlinks. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
 
