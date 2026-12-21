@@ -23,7 +23,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Build with the minimum supported Rust
@@ -52,13 +52,15 @@ jobs:
               image="$RUNNER_TEMP/$format.sparseimage"
               mount="$RUNNER_TEMP/$format"
               mkdir "$mount"
-              hdiutil create -size 1g -type SPARSE -fs "$format" -volname "Flow$format" "$image"
+              fs=APFS
+              if [ "$format" = APFSX ]; then fs="Case-sensitive APFS"; fi
+              hdiutil create -size 1g -type SPARSE -fs "$fs" -volname "Flow$format" "$image"
               hdiutil attach -nobrowse -mountpoint "$mount" "$image"
             done
             export FLOW_CASE_SENSITIVE_DIR="$RUNNER_TEMP/APFSX"
             export FLOW_CASE_INSENSITIVE_DIR="$RUNNER_TEMP/APFS"
             export TMPDIR="$FLOW_CASE_SENSITIVE_DIR"
-            cargo test --locked -p flow-cli -p flow-local
+            cargo test --release --locked -p flow-cli -p flow-local
           fi
           python3 tests/test_filesystem.py -v
           python3 -m unittest discover -s tests -p test_offline.py -v
@@ -71,7 +73,7 @@ jobs:
               hdiutil detach "$RUNNER_TEMP/$format" || true
             fi
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: flow-cli-${{ matrix.platform }}
           path: dist/*.tar.gz*
@@ -84,7 +86,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: flow-cli-*
           merge-multiple: true
