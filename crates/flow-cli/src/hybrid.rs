@@ -360,6 +360,7 @@ pub fn open(cli: &Cli, dir: &Path, cfg: Config<'_>) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    crate::check_new_checkout_parent(dir)?;
     fs::create_dir_all(parent)?;
     let exists = dir.try_exists()?;
     let staging_parent = if exists { dir } else { parent };
@@ -369,6 +370,9 @@ pub fn open(cli: &Cli, dir: &Path, cfg: Config<'_>) -> Result<()> {
             && outside_metadata(&staging_parent.canonicalize()?),
         "Choose a new or empty checkout directory."
     );
+    if exists {
+        flow_local::require_case_sensitive(dir)?;
+    }
     // A failed transfer leaves the destination untouched. A server workspace
     // created just before a disconnect remains recoverable using --resume.
     let stage = tempfile::Builder::new()

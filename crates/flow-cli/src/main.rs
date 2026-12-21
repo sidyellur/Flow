@@ -16,7 +16,7 @@ mod working;
 use std::{
     env, fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -347,6 +347,25 @@ fn slug(task: &str) -> Result<String> {
     Ok(name)
 }
 
+// A new checkout may have several missing parents. Probe the nearest
+// existing directory before mkdir, reserving a workspace or sending data.
+fn check_new_checkout_parent(dir: &Path) -> Result<()> {
+    if dir.try_exists()? {
+        return Ok(());
+    }
+    for path in dir.ancestors().skip(1) {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        if path.try_exists()? {
+            return flow_local::require_case_sensitive(path);
+        }
+    }
+    bail!("No accessible checkout parent for {}", dir.display())
+}
+
 fn branch_head(api: &Repository, branch: &str) -> Result<String> {
     api.branches()?
         .into_iter()
@@ -406,12 +425,19 @@ impl Cli {
         for path in paths {
             validate_path(path).map_err(anyhow::Error::msg)?;
         }
+        ensure!(
+            !dir.is_symlink(),
+            "Choose a checkout directory that is not a symlink."
+        );
+        check_new_checkout_parent(dir)?;
         fs::create_dir_all(dir)?;
         ensure!(
             fs::read_dir(dir)?.next().is_none(),
             "{} isn't empty. Choose a new directory.",
             dir.display()
         );
+        // Confirm the actual new directory as well. Case folding can be per-directory.
+        flow_local::require_case_sensitive(dir)?;
         let api = connect(repo)?;
         if create {
             api.init()?;

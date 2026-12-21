@@ -408,12 +408,12 @@ fn check_recovery_space(root: &Path, lengths: impl Iterator<Item = u64>) -> Resu
     };
     // The archive metadata has already been unpacked on the destination
     // filesystem. Estimate additional file blocks, rounding each file up.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let (block_size, available) = {
         let stats = rustix::fs::statvfs(root).context("checking free space for recovery")?;
         (stats.f_frsize.max(1), stats.f_bavail)
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let (block_size, available) = {
         let _ = root;
         (1, u64::MAX)
@@ -447,6 +447,7 @@ fn check_recovery_limits(
 pub fn recover(source: &Path, destination: &Path) -> Result<Report> {
     fresh(destination)?;
     let dir = parent(destination)?;
+    flow_local::require_case_sensitive(&dir)?;
     ensure!(
         fs::symlink_metadata(source)?.is_file(),
         "choose a regular backup file"
@@ -489,6 +490,19 @@ mod tests {
     use super::*;
     use flow_local::{Revision, Workspace};
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_fails_when_destination_space_cannot_be_checked() -> Result<()> {
+        let dir = TempDir::new()?;
+        check_recovery_space(dir.path(), std::iter::empty())?;
+        let missing = dir.path().join("missing");
+        let error = check_recovery_space(&missing, std::iter::empty()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("checking free space for recovery"));
+        Ok(())
+    }
 
     #[test]
     fn recovery_checks_expanded_bytes_and_rounds_up_each_files_block_count() {
