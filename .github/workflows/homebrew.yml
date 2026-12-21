@@ -1,0 +1,78 @@
+name: Homebrew
+
+on:
+  pull_request:
+    paths: ['Formula/**', 'scripts/update-homebrew.py', '.github/workflows/homebrew.yml']
+  push:
+    branches: [main]
+    paths: ['Formula/**', 'scripts/update-homebrew.py', '.github/workflows/homebrew.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: Homebrew/actions/setup-homebrew@adc387859055a3361ce97cd8b835d79563269a3f
+        with:
+          stable: true
+      - name: Install alongside an existing flow command and test a local project
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the proposed formula on PRs and the documented tap URL on main.
+          remote="file://$GITHUB_WORKSPACE"
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            remote="https://github.com/$GITHUB_REPOSITORY"
+          fi
+          brew tap sidyellur/flow "$remote"
+          package=sidyellur/flow/flow-vcs
+          fixture=$(mktemp -d)
+          printf '#!/bin/sh\necho existing-flow\n' > "$fixture/flow"
+          chmod +x "$fixture/flow"
+          export PATH="$(brew --prefix)/bin:$fixture:$PATH"
+          test "$(flow)" = existing-flow
+
+          brew install "$package"
+          hash -r
+          test "$(flow)" = existing-flow
+          flow-vcs --version
+          brew test "$package"
+
+          work="$RUNNER_TEMP/flow-brew"
+          mkdir "$work"
+          if [ "$RUNNER_OS" = macOS ]; then
+            image="$RUNNER_TEMP/flow-brew.sparseimage"
+            hdiutil create -size 512m -type SPARSE -fs 'Case-sensitive APFS' -volname FlowBrew "$image"
+            hdiutil attach -nobrowse -mountpoint "$work" "$image"
+            trap 'hdiutil detach "$work"' EXIT
+          fi
+          (
+            cd "$(mktemp -d "$work/project.XXXXXXXX")"
+            flow-vcs init
+            printf 'hello\n' > hello.txt
+            flow-vcs save "First draft"
+            flow-vcs submit
+            flow-vcs history | grep -F 'First draft'
+            flow-vcs doctor
+            export PATH="$(brew --prefix "$package")/libexec:$PATH"
+            test "$(flow --version)" = "$(flow-vcs --version)"
+          )
+          brew uninstall "$package"
+          hash -r
+          test "$(flow)" = existing-flow
+          test -z "$(command -v flow-vcs)"
+          brew untap sidyellur/flow

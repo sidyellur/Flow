@@ -19,14 +19,15 @@ class FlowVcs < Formula
   end
 
   def install
-    bin.install "bin/flow" => "flow-vcs"
+    libexec.install "bin/flow"
+    bin.install_symlink libexec/"flow" => "flow-vcs"
   end
 
   def caveats
     <<~EOS
-      Use flow-vcs for version control. The flow command is reserved for
-      Meta's JavaScript type checker. Work in a case-sensitive directory.
-      On macOS, choose an APFS (Case-sensitive) volume or disk image.
+      Run flow-vcs for version control. Existing flow commands stay unchanged.
+      For the short name, use #{opt_libexec}/flow.
+      Work on a case-sensitive volume. On macOS, choose APFS (Case-sensitive).
     EOS
   end
 
