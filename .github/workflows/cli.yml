@@ -1,0 +1,104 @@
+name: CLI packages
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+          - runner: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build with the minimum supported Rust
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo check --locked --workspace --all-targets
+          fi
+          mkdir dist
+          sh scripts/package-cli.sh dist
+      - name: Test the extracted CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shasum -a 256 -c *.sha256
+          tar -xzf *.tar.gz
+          binaries=("$PWD"/flow-cli-*/bin/flow)
+          export FLOW_BIN="${binaries[0]}"
+          "$FLOW_BIN" --version
+          cd ..
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Keep the case behavior of the runner's startup disk irrelevant.
+            for format in APFS APFSX; do
+              image="$RUNNER_TEMP/$format.sparseimage"
+              mount="$RUNNER_TEMP/$format"
+              mkdir "$mount"
+              hdiutil create -size 1g -type SPARSE -fs "$format" -volname "Flow$format" "$image"
+              hdiutil attach -nobrowse -mountpoint "$mount" "$image"
+            done
+            export FLOW_CASE_SENSITIVE_DIR="$RUNNER_TEMP/APFSX"
+            export FLOW_CASE_INSENSITIVE_DIR="$RUNNER_TEMP/APFS"
+            export TMPDIR="$FLOW_CASE_SENSITIVE_DIR"
+            cargo test --locked -p flow-cli -p flow-local
+          fi
+          python3 tests/test_filesystem.py -v
+          python3 -m unittest discover -s tests -p test_offline.py -v
+          python3 -m unittest discover -s tests -p test_recovery.py -v
+      - name: Detach test volumes
+        if: always() && runner.os == 'macOS'
+        run: |
+          for format in APFSX APFS; do
+            if [ -e "$RUNNER_TEMP/$format.sparseimage" ]; then
+              hdiutil detach "$RUNNER_TEMP/$format" || true
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flow-cli-${{ matrix.platform }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flow-cli-*
+          merge-multiple: true
+      - name: Publish the two tested archives for the matching version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=()
+          for platform in linux-x86_64 macos-arm64; do
+            archive="flow-cli-${GITHUB_REF_NAME#v}-$platform.tar.gz"
+            sha256sum -c "$archive.sha256"
+            files+=("$archive" "$archive.sha256")
+          done
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Flow $GITHUB_REF_NAME" --generate-notes \
+            --notes "Experimental CLI builds require a case-sensitive working directory. The Apple silicon build has no Developer ID signature or notarization. Verify your archive with its accompanying SHA-256 file. See the Quickstart in the README for installation and platform details."
