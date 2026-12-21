@@ -33,6 +33,28 @@ Linux x86-64 is the primary platform. The macOS CLI on Apple silicon is experime
 
 **Use a case-sensitive working directory.** On most Macs the startup volume treats `A.txt` and `a.txt` as the same file. In Disk Utility, create a separate **APFS (Case-sensitive)** volume or disk image, then work there (for example, `cd /Volumes/FlowWork`). [More about the filesystem check](docs/local.md#choose-a-working-directory).
 
+### Install with Homebrew
+
+On Apple silicon macOS or Linux x86-64, run the following commands once. Homebrew manages the tap and verifies the prebuilt binary. No Rust toolchain or manual checkout is needed.
+
+```sh
+brew tap sidyellur/flow https://github.com/sidyellur/Flow
+brew install sidyellur/flow/flow-vcs
+flow-vcs --version
+```
+
+**Homebrew users should run `flow-vcs` wherever this guide says `flow`.** Homebrew’s `brew install flow` installs Meta’s JavaScript type checker. Both can coexist. To use `flow` for version control in the current shell only when the name is free, run the following command.
+
+```sh
+if ! command -v flow >/dev/null 2>&1; then
+  export PATH="$(brew --prefix sidyellur/flow/flow-vcs)/libexec:$PATH"
+fi
+```
+
+[Homebrew upgrades, removal and troubleshooting](docs/homebrew.md) · [Skip to your first project](#try-flow)
+
+### Other installation options
+
 Run `command -v flow` first. Meta’s JavaScript type checker also uses the name `flow`. If it is installed, keep the two executables in separate directories and use the full path to the one you want.
 
 - **Prebuilt CLI** — Download the matching `linux-x86_64` or `macos-arm64` archive and its `.sha256` file from [GitHub Releases](https://github.com/sidyellur/Flow/releases). Run `shasum -a 256 -c ARCHIVE.tar.gz.sha256` with the actual filename, then extract the archive and follow `INSTALL.md`. The macOS build has no Apple Developer ID signature or notarization. If macOS blocks it, use the source install.
@@ -45,6 +67,8 @@ flow --version
 ```
 
 The PATH change lasts for this shell. Add the export to `~/.zshrc` or `~/.bashrc` to keep it for future sessions.
+
+### Try Flow
 
 Start outside any existing checkout on the chosen volume. Local use needs no server, database setup, credentials or Git installation.
 
