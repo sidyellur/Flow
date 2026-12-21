@@ -173,6 +173,7 @@ fn staged(dir: &Path, build: impl FnOnce(&Path) -> Result<Value>) -> Result<Valu
             .any(|p| p.eq_ignore_ascii_case(".git") || p.eq_ignore_ascii_case(".flow")),
         "Choose a directory outside repository metadata"
     );
+    flow_local::require_case_sensitive(&parent)?;
     let stage = TempDir::with_prefix_in(".flow-exchange-", &parent)?;
     let repo = stage.path().join("result");
     fs::create_dir(&repo)?;

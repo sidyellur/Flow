@@ -1,12 +1,13 @@
-# Flow 0.5.0 for Linux x86-64
+# Flow 0.5.1 for Linux x86-64
 
 Run this build on Linux x86-64 with glibc 2.34 or newer and libgcc. Keep your existing version history and backups during evaluation. You do not need Rust or Git to use the included binaries.
 
 ## Start offline
 
-From the extracted directory, put the CLI on your path for this terminal. Check first for a conflicting program called `flow`.
+From the extracted directory, put the CLI on your path for this terminal. Use a case-sensitive working directory. Check first for a conflicting program called `flow`, such as Meta’s JavaScript type checker.
 
 ```sh
+command -v flow
 export PATH="$PWD/bin:$PATH"
 flow --version
 cd "$(mktemp -d)"

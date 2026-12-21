@@ -30,7 +30,7 @@ flow recover "$safe/project.flowbackup" "$safe/restored"
 )
 ```
 
-Recovery checks the expanded size of the active working tree before creating the destination. It counts every copy of a shared blob. The default limit is 1 GiB. For a larger trusted tree, set `FLOW_RECOVER_MAX_BYTES` to a byte count, for example `FLOW_RECOVER_MAX_BYTES=4294967296 flow recover "$safe/project.flowbackup" "$safe/restored"`. On Linux, Flow also estimates available file blocks. Leave extra space for directories, metadata and temporary storage. The check does not reserve space.
+Recovery checks the expanded size of the active working tree before creating the destination. It counts every copy of a shared blob. The default limit is 1 GiB. For a larger trusted tree, set `FLOW_RECOVER_MAX_BYTES` to a byte count, for example `FLOW_RECOVER_MAX_BYTES=4294967296 flow recover "$safe/project.flowbackup" "$safe/restored"`. On Unix, including Linux and macOS, Flow also checks available file blocks and stops if it cannot determine free space. Leave extra space for directories, metadata and temporary storage. The check does not reserve space.
 
 Compare the two doctor reports. Inspect representative historical files with `flow show REV PATH` and confirm the expected branch and workspace heads before using the restored copy. Copy the verified archive to a separate device or a backup service you trust.
 

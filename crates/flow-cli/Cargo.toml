@@ -2,6 +2,7 @@
 name = "flow-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -22,5 +23,8 @@ serde_json.workspace = true
 uuid.workspace = true
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs", "event", "net", "process"] }
+rustix = { version = "1", features = ["event", "net", "process"] }

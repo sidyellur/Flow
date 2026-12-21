@@ -82,7 +82,7 @@ fn limited_file(file: &Path, size: u64) -> Result<impl Read> {
     );
     // Enumeration and open are separate operations. A leaf replaced with a
     // symlink or FIFO in between must neither redirect nor block the reader.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let file = {
         use rustix::fs::{open, Mode, OFlags};
         let flags =
@@ -95,7 +95,7 @@ fn limited_file(file: &Path, size: u64) -> Result<impl Read> {
         );
         handle
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let file = File::open(file)?;
     Ok(file.take(MAX_BLOB_BYTES as u64 + 1))
 }
@@ -994,21 +994,34 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn regular_file_open_refuses_replacement_links_and_pipes() {
-        use rustix::fs::{mkfifoat, Mode, CWD};
-        let (dir, store) = project();
+        let dir = tempdir().unwrap();
         let path = dir.path().join("item");
         fs::write(&path, "plain file").unwrap();
         let metadata = fs::symlink_metadata(&path).unwrap();
-        fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(store.root.join(".flow/HEAD"), &path).unwrap();
+        let target = dir.path().join("other");
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(target, &path).unwrap();
         assert!(limited_file(&path, metadata.len()).is_err());
         fs::remove_file(&path).unwrap();
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
-        // Keep the test bounded even if an implementation omits O_NONBLOCK.
-        let _peer = File::options().read(true).write(true).open(&path).unwrap();
-        assert!(limited_file(&path, metadata.len()).is_err());
+
+        // macOS has the POSIX utility but no mkfifoat. Leave the pipe without
+        // a writer so an open missing O_NONBLOCK would hang before fstat.
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            tx.send(limited_file(&path, metadata.len()).is_err())
+                .unwrap();
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a replacement FIFO must not block"));
+        reader.join().unwrap();
     }
 
     #[test]

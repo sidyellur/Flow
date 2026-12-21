@@ -29,17 +29,27 @@ Flow is written in Rust and self-hosted. It uses its own storage and protocol, m
 
 ## Quickstart
 
-On Linux, install the CLI from this checkout with stable Rust, Cargo and a C compiler. This command installs a program called `flow`. Check for an existing program with the same name first. For a prebuilt package, follow its `INSTALL.md`.
+Linux x86-64 is the primary platform. The macOS CLI on Apple silicon is experimental. `flow monitor` is Linux-only.
+
+**Use a case-sensitive working directory.** On most Macs the startup volume treats `A.txt` and `a.txt` as the same file. In Disk Utility, create a separate **APFS (Case-sensitive)** volume or disk image, then work there (for example, `cd /Volumes/FlowWork`). [More about the filesystem check](docs/local.md#choose-a-working-directory).
+
+Run `command -v flow` first. Meta’s JavaScript type checker also uses the name `flow`. If it is installed, keep the two executables in separate directories and use the full path to the one you want.
+
+- **Prebuilt CLI** — Download the matching `linux-x86_64` or `macos-arm64` archive and its `.sha256` file from [GitHub Releases](https://github.com/sidyellur/Flow/releases). Run `shasum -a 256 -c ARCHIVE.tar.gz.sha256` with the actual filename, then extract the archive and follow `INSTALL.md`. The macOS build has no Apple Developer ID signature or notarization. If macOS blocks it, use the source install.
+- **From source** — Install Rust 1.96 or newer with Cargo and a C compiler (on macOS, `xcode-select --install` provides the compiler). From an existing checkout use `cargo install --locked --path crates/flow-cli`. To install directly without a checkout, run the following commands.
 
 ```sh
-cargo install --locked --path crates/flow-cli
+cargo install --locked --git https://github.com/sidyellur/Flow flow-cli
 export PATH="$HOME/.cargo/bin:$PATH"
+flow --version
 ```
 
-Start in any disposable directory outside the source checkout. Local use needs no server, database setup, credentials or Git installation.
+The PATH change lasts for this shell. Add the export to `~/.zshrc` or `~/.bashrc` to keep it for future sessions.
+
+Start outside any existing checkout on the chosen volume. Local use needs no server, database setup, credentials or Git installation.
 
 ```sh
-cd "$(mktemp -d)"
+cd "$(mktemp -d "$PWD/flow-demo.XXXXXXXX")" || exit
 flow init
 printf 'Hello, Flow!\n' > hello.txt
 flow status
@@ -49,7 +59,7 @@ flow history
 flow doctor
 ```
 
-**Flow 0.5.0 is experimental.** Keep your original history and independent backups while evaluating it. Both modes preserve file contents, executable bits and safe relative symlinks. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
+**Flow 0.5.1 is experimental.** Keep your original history and independent backups while evaluating it. Both modes preserve file contents, executable bits and safe relative symlinks. Both require a case-sensitive working tree, a single writer per checkout, and a maximum file size of 128 MiB.
 
 Linux saves reuse unchanged tracked files when the index is safe to use. Large batches of new files go directly into compressed packs. Run `flow pack` to compact a local project manually. Once packed, use Flow 0.3 or later for that repository. See [compatibility and storage](docs/local.md#compact-a-local-project).
 
@@ -214,7 +224,7 @@ Record the recovery project name and verify branch tips, historical revisions, a
 
 ## Build a portable release
 
-On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.5.0-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
+On Linux x86-64 with GNU coreutils and tar, run `sh scripts/package.sh /path/to/empty-directory`. It builds both release binaries and places a compressed package and separate SHA-256 checksum in that directory. The package includes `INSTALL.md`, a Compose deployment using the bundled server binary, recovery scripts, and benchmark materials. The recipient needs a compatible glibc and libgcc. Verify the checksum in the download directory with `sha256sum -c flow-0.5.1-linux-x86_64.tar.gz.sha256` before extracting a package from a trusted source.
 
 ## Development and verification
 

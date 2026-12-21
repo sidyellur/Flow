@@ -27,6 +27,29 @@ const INDEX_BYTES: usize = MAX_CHUNKS * 68;
 
 pub type Tree = BTreeMap<String, Entry>;
 
+/// Check the actual destination. Two directories on the same machine can
+/// have different case semantics, even on a single filesystem.
+pub fn require_case_sensitive(directory: &Path) -> Result<()> {
+    let probe = tempfile::Builder::new()
+        .prefix(".flow-case-")
+        .suffix(".a")
+        .tempfile_in(directory)
+        .with_context(|| format!("cannot check case sensitivity in {}", directory.display()))?;
+    // Only the extension changes. Never write to or follow the alternate name.
+    let lookup = fs::symlink_metadata(probe.path().with_extension("A"));
+    probe
+        .close()
+        .context("removing the case-sensitivity probe")?;
+    match lookup {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("checking the case of the destination filename"),
+        Ok(_) => anyhow::bail!(
+            "Flow needs a case-sensitive filesystem. The directory {} treats A and a as the same name. On macOS use an APFS (Case-sensitive) volume or disk image.",
+            directory.display()
+        ),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Revision {
@@ -283,6 +306,7 @@ impl Store {
     /// replace an existing .flow of any type, including a broken symlink.
     pub fn init(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
+        require_case_sensitive(&root)?;
         let meta = root.join(".flow");
         fs::create_dir(&meta).context("cannot create .flow; check for an existing repository")?;
         // Keep private local history out of an enclosing Git working tree.

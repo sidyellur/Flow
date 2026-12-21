@@ -1,6 +1,14 @@
 # Local projects
 
-A local project holds its history in `.flow/`. It needs only the CLI, enough free space for the saved history, and a case-sensitive filesystem. The tested platform is Linux x86-64. Use one writer per directory. Commands take a nonblocking lock. A second Flow process that needs the lock exits with retry guidance. Avoid editing the same files with other programs during a checkout.
+A local project holds its history in `.flow/`. It needs only the CLI, enough free space for the saved history, and a case-sensitive filesystem. Linux x86-64 is the primary platform. The macOS CLI on Apple silicon is experimental. Only Linux supports `flow monitor`. Use one writer per directory. Commands take a nonblocking lock. A second Flow process that needs the lock exits with retry guidance. Avoid editing the same files with other programs during a checkout.
+
+## Choose a working directory
+
+Flow must be able to store both `A.txt` and `a.txt`. On macOS, ordinary APFS is typically case-insensitive. Use Disk Utility to add a new **APFS (Case-sensitive)** volume or create a disk image with that format. Mount it and work inside it, for example with `cd /Volumes/FlowWork`. The CLI itself can live on your normal startup volume.
+
+Before creating a project or checkout, `flow init`, `flow open` (including `--hybrid`) and `flow import` test the destination with a temporary file. If a different capitalization resolves to the same name, Flow removes the probe and stops before recording history or contacting the server. Git export and backup recovery also require a case-sensitive destination.
+
+For an existing local project on an unsuitable volume, keep the original intact. Copy any unsaved work separately, then use [backup and recovery](recovery.md) to restore saved history to a new directory on a case-sensitive volume. Check the restored project with `flow doctor`.
 
 ## Record the first change
 
