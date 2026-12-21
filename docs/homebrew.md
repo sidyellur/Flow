@@ -45,6 +45,8 @@ brew uninstall sidyellur/flow/flow-vcs
 brew untap sidyellur/flow
 ```
 
+If Homebrew kept older versions after an upgrade, it may refuse to untap while one is still installed. Check with `brew list --versions flow-vcs`. Repeat `brew uninstall sidyellur/flow/flow-vcs` for any remaining versions you want to remove, then retry `brew untap sidyellur/flow`.
+
 Your projects and their `.flow` history remain on disk. Remove any optional PATH entry you added to your shell profile.
 
 ## Publish a formula update
