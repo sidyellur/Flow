@@ -29,6 +29,18 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// The server refused or failed a request for lack of capacity, as far as a
+/// client can tell. Transport failures don't count: those may take minutes.
+pub fn overloaded(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|e| busy(e.status))
+}
+
+fn busy(status: u16) -> bool {
+    status == 429 || status >= 500
+}
+
 // Never reserve based on an untrusted Content-Length. Check it early, then
 // enforce the same limit while reading, including chunked responses.
 fn body(response: Response, limit: usize) -> Result<Vec<u8>> {
@@ -58,12 +70,23 @@ fn send(request: RequestBuilder) -> Result<Response> {
     if status.is_success() {
         return Ok(response);
     }
-    Err(ApiError {
+    let detail = serde_json::from_slice(&body(response, MAX_ERROR_BYTES)?);
+    let status_only = || ErrorResponse {
+        code: "unavailable".into(),
+        message: format!("The server or a proxy replied {status}."),
+        retryable: false,
+        conflicts: vec![],
+    };
+    let error = |detail| ApiError {
         status: status.as_u16(),
-        detail: serde_json::from_slice(&body(response, MAX_ERROR_BYTES)?)
-            .with_context(|| format!("invalid error response ({status})"))?,
-    }
-    .into())
+        detail,
+    };
+    // A proxy in front of a busy server answers with its own error page.
+    let error = match detail {
+        Err(_) if busy(status.as_u16()) => error(status_only()),
+        detail => error(detail.with_context(|| format!("invalid error response ({status})"))?),
+    };
+    Err(error.into())
 }
 
 fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
@@ -131,6 +154,12 @@ impl Repository {
             token: token.into(),
             name: name.into(),
         })
+    }
+
+    /// The same repository and credential over new connections, all of which
+    /// close when the result is dropped.
+    pub fn reconnect(&self) -> Result<Self> {
+        Self::new(self.base.as_str(), &self.token, &self.name)
     }
 
     fn endpoint(&self, tail: &[&str]) -> Url {
@@ -222,6 +251,18 @@ impl Repository {
 
     pub fn blob(&self, hash: &str) -> Result<Vec<u8>> {
         body(send(self.get(&["blobs", hash]))?, MAX_BLOB_BYTES)
+    }
+
+    /// Fetch a blob only if it fits the limit. A larger one returns `None`
+    /// after reading at most one byte beyond the limit.
+    pub fn blob_within(&self, hash: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        let response = send(self.get(&["blobs", hash]))?;
+        if response.content_length().is_some_and(|n| n > limit as u64) {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        response.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        Ok((bytes.len() <= limit).then_some(bytes))
     }
 
     pub fn file(&self, at: &str, path: &str) -> Result<Vec<u8>> {

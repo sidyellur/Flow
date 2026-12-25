@@ -1,7 +1,7 @@
 //! A hybrid checkout is an ordinary local repository. Only explicit replication
 //! touches the server. A link pairs two immutable snapshots, so changes between
 //! checkpoints can be batched without scanning the working directory.
-use crate::{offline, reconcile, working, Cli};
+use crate::{offline, reconcile, transfer, working, Cli};
 use anyhow::{ensure, Context, Result};
 use flow_client::{ApiError, Repository};
 use flow_core::{
@@ -195,24 +195,9 @@ fn snapshot(api: &Repository, head: &str, paths: &[String]) -> Result<Tree> {
     Ok(tree)
 }
 
-fn fetch(store: &Store, api: &Repository, hash: &str) -> Result<()> {
-    flow_local::validate_hash(hash)?;
-    let bytes = api.blob(hash)?;
-    ensure!(
-        blake3::hash(&bytes).to_hex().as_str() == hash,
-        "Server sent corrupt file contents."
-    );
-    store.put_blob(&bytes)?;
-    Ok(())
-}
-
 fn hydrate(store: &Store, api: &Repository, old: &Tree, new: &Tree) -> Result<()> {
-    let mut known: HashSet<_> = old.values().map(|e| &e.hash).collect();
-    for entry in new.values() {
-        if known.insert(&entry.hash) {
-            fetch(store, api, &entry.hash)?;
-        }
-    }
+    let known = old.values().map(|e| &e.hash).collect();
+    transfer::download(store, api, known, new.values().map(|e| &e.hash))?;
     working::check_snapshot(store, new)
 }
 
@@ -537,10 +522,9 @@ fn replicate(access: Access<'_>, expected: Option<&Link>) -> Result<Link> {
         let recovering = link.pending.is_some() && link.remote != ws.head;
         let mut next = link.clone();
         if !request.changes.is_empty() {
-            for hash in blobs {
-                let bytes = access.checked(&link, &head, |store| store.blob(&hash))?;
-                ensure!(api.upload(bytes)?.hash == hash, "Server blob mismatch.");
-            }
+            transfer::upload(&api, &blobs, |hash| {
+                access.checked(&link, &head, |store| store.blob(hash))
+            })?;
             next.pending = Some(head.clone());
             access.checked(&link, &head, |store| offline::cache(store, FILE, &next))?;
             let response = api.save(&request);
@@ -592,15 +576,14 @@ fn remember<T>(store: &Store, api: &Repository, result: Result<T>) -> Result<T> 
         return result;
     };
     let sparse = working::sparse(store)?;
-    let mut known = HashSet::new();
     let list = &error.detail.conflicts;
-    for c in list.iter().filter(|c| working::selected(&c.path, &sparse)) {
-        for hash in [&c.base, &c.ours, &c.theirs].into_iter().flatten() {
-            if known.insert(hash) && store.blob(hash).is_err() {
-                fetch(store, api, hash)?;
-            }
-        }
-    }
+    let sides = list
+        .iter()
+        .filter(|c| working::selected(&c.path, &sparse))
+        .flat_map(|c| [&c.base, &c.ours, &c.theirs])
+        .flatten()
+        .filter(|hash| store.blob(hash).is_err());
+    transfer::download(store, api, HashSet::new(), sides)?;
     offline::cache(store, "conflicts.json", &(store.head(), list))?;
     result
 }
