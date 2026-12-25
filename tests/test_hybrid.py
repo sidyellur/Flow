@@ -1,6 +1,6 @@
 """Exercise hybrid checkouts against the same disposable service as test_acceptance."""
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from importlib import import_module
 import json
 import os
@@ -337,6 +337,156 @@ class HybridWorkflow(unittest.TestCase):
         self.addCleanup(proxy.shutdown)
         self.url = f"http://127.0.0.1:{proxy.server_port}"
         return receipts
+
+    def watch_blobs(self, limit):
+        """Hold small blob requests until several overlap. Never hold the last ones."""
+        class Watch:
+            def __init__(self):
+                self.ready = threading.Condition()
+                self.active = self.peak = 0
+                self.small, self.large = [], []
+                self.crowded = False
+                self.damage = lambda method, body: (200, body)
+
+        watch = Watch()
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                size = int(self.headers.get("Content-Length", 0))
+                data = self.rfile.read(size) if self.command == "POST" else None
+                is_blob = "/blobs" in self.path
+                headers = {k: v for k, v in self.headers.items()
+                           if k.lower() in ("authorization", "content-type")}
+                if is_blob:
+                    with watch.ready:
+                        watch.active += 1
+                        watch.peak = max(watch.peak, watch.active)
+                        watch.ready.notify_all()
+                try:
+                    try:
+                        with urlopen(Request(server.URL + self.path, data=data, headers=headers),
+                                     timeout=10) as response:
+                            status, body = response.status, response.read()
+                    except HTTPError as exc:
+                        with exc:
+                            status, body = exc.code, exc.read()
+                    if is_blob:
+                        content = body if data is None else data
+                        with watch.ready:
+                            if len(content) > limit:
+                                watch.large.append(content)
+                                watch.crowded |= data is not None and watch.active > 1
+                            else:
+                                watch.small.append(content)
+                                watch.ready.wait_for(lambda: watch.peak >= 6, timeout=5)
+                        if status == 200:
+                            status, body = watch.damage(self.command, body)
+                finally:
+                    if is_blob:
+                        with watch.ready:
+                            watch.active -= 1
+                try:
+                    self.send_response(status)
+                    if not self.server.chunked:
+                        self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except ConnectionError:
+                    pass  # The client abandons a large reply it wants to defer.
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        proxy.chunked = False
+        watch.proxy = proxy
+        self.addCleanup(proxy.server_close)
+        worker = threading.Thread(target=proxy.serve_forever, args=(0.01,))
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(proxy.shutdown)
+        self.url = f"http://127.0.0.1:{proxy.server_port}"
+        return watch
+
+    def test_small_files_overlap_while_large_files_transfer_alone(self):
+        limit = 512 * 1024
+        files = {f"d{i % 4}/f{i}": b"%d " % i * 50 for i in range(40)}
+        files["at-limit"] = b"a" * limit
+        files["over"] = b"b" * (limit + 1)
+        files["big"] = os.urandom(3 * limit)
+        distinct = len(files)
+        files["copy"] = files["big"]
+        files["empty"] = b""
+
+        watch = self.watch_blobs(limit)
+        tree = self.open("writer")
+        for path, data in files.items():
+            (tree / path).parent.mkdir(exist_ok=True)
+            (tree / path).write_bytes(data)
+        self.flow(tree, "save", "many", offline=True)
+        self.flow(tree, "checkpoint")
+        self.assertTrue(6 <= watch.peak <= 8, watch.peak)
+        self.assertFalse(watch.crowded)
+        self.assertEqual(len(watch.small), distinct - 2 + 1)
+        self.assertCountEqual(watch.large, [files["over"], files["big"]])
+        self.flow(tree, "submit", "--server")
+
+        # A reply without a declared length must not be trusted or fetched forever.
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                watch.peak, watch.small, watch.large = 0, [], []
+                watch.proxy.chunked = chunked
+                peer = self.open(f"reader-{int(chunked)}")
+                self.assertEqual(files, {p.relative_to(peer).as_posix(): p.read_bytes()
+                                         for p in peer.rglob("*")
+                                         if p.is_file() and ".flow" not in p.parts})
+                self.assertTrue(6 <= watch.peak <= 8, watch.peak)
+                self.assertEqual(len(watch.small), distinct - 2 + 1)
+                # Discovered during the overlapping pass, then fetched alone.
+                self.assertEqual(len(watch.large), 4)
+
+    def test_one_failed_transfer_publishes_nothing_and_can_be_retried(self):
+        watch = self.watch_blobs(512 * 1024)
+        tree = self.open("writer")
+        for i in range(30):
+            (tree / f"f{i}").write_bytes(b"file %d" % i)
+        self.flow(tree, "save", "many", offline=True)
+
+        # A proxy at its connection limit rejects overlapping requests with a
+        # page of its own. The same requests succeed one at a time.
+        crowded = self.open("crowded")
+        (crowded / "a").write_bytes(b"first")
+        (crowded / "b").write_bytes(b"second")
+        self.flow(crowded, "save", "pair", offline=True)
+        refusals = iter([(503, b"<html>busy</html>")] * 2)
+        watch.damage = lambda method, body: next(refusals, (200, body))
+        watch.peak = 8
+        self.flow(crowded, "checkpoint")
+        self.assertEqual(self.file("b", self.workspace("crowded")["head"]), b"second")
+        self.assertIsNone(next(refusals, None))
+
+        refused = self.api("POST", "blobs", b"file 17")["hash"]
+        watch.damage = lambda method, body: (
+            (500, b"") if method == "POST" and refused.encode() in body else (200, body))
+        self.flow(tree, "checkpoint", fail=True)
+        self.assertEqual(self.workspace("writer")["head"], self.initial)
+        self.assertEqual(self.state(tree), "saved")
+        watch.damage = lambda method, body: (200, body)
+        self.flow(tree, "submit", "--server")
+        for i in range(30):
+            self.assertEqual(self.file(f"f{i}"), b"file %d" % i)
+
+        watch.damage = lambda method, body: (
+            (200, b"file XX") if body == b"file 17" else (200, body))
+        error = self.flow(self.root, "open", self.repo, "bad", "--hybrid", "--workspace", "bad",
+                          fail=True)
+        self.assertIn("corrupt", json.dumps(error))
+        self.assertFalse((self.root / "bad" / "f0").exists())
+        watch.damage = lambda method, body: (200, body)
+        good = self.open("good")
+        self.assertEqual((good / "f17").read_bytes(), b"file 17")
 
     def test_racing_update_after_preflight_cannot_be_overwritten(self):
         def competing_save():

@@ -1,6 +1,6 @@
 //! Explicit snapshot exchange. A link is a local preference, never part of
 //! imported or backed-up history. A normal offline command never follows it.
-use crate::{offline, reconcile, working, Cli};
+use crate::{offline, reconcile, transfer, working, Cli};
 use anyhow::{ensure, Context, Result};
 use flow_client::Repository;
 use flow_core::{validate_name, CreateWorkspace, Outcome, Patch, Save, Submit};
@@ -132,17 +132,9 @@ pub fn exchange(cli: &Cli, store: &mut Store, submit: bool) -> Result<()> {
         Some(id) => snapshot(&api, id)?,
         None => Tree::new(),
     };
-    let mut known: HashSet<_> = tree.values().map(|e| &e.hash).collect();
-    for entry in current.values().chain(base.values()) {
-        if known.insert(&entry.hash) {
-            let data = api.blob(&entry.hash)?;
-            ensure!(
-                blake3::hash(&data).to_hex().as_str() == entry.hash,
-                "Server sent corrupt file contents."
-            );
-            store.put_blob(&data)?;
-        }
-    }
+    let known = tree.values().map(|e| &e.hash).collect();
+    let wanted = current.values().chain(base.values()).map(|e| &e.hash);
+    transfer::download(store, &api, known, wanted)?;
     let (merged, conflicts) = reconcile::merge_trees(store, &base, &tree, &current)?;
     if !conflicts.is_empty() {
         return Err(offline::report_conflict(store, conflicts)?);
@@ -210,19 +202,17 @@ fn publish(
         );
     }
     let mut known: HashSet<_> = current.values().map(|e| &e.hash).collect();
+    let mut blobs = Vec::new();
     let mut changes = Patch::new();
     for path in reconcile::changed(current, tree) {
-        let hash = tree.get(path).map(|e| &e.hash);
-        if let Some(id) = hash {
-            if known.insert(id) {
-                ensure!(
-                    api.upload(store.blob(id)?)?.hash == *id,
-                    "Server blob mismatch at {path}"
-                );
+        if let Some(entry) = tree.get(path) {
+            if known.insert(&entry.hash) {
+                blobs.push(entry.hash.clone());
             }
         }
         changes.insert(path.into(), tree.get(path).map(Entry::encode));
     }
+    transfer::upload(api, &blobs, |hash| store.blob(hash))?;
     let saved = api.save(&Save {
         checkpoint: None,
         workspace: name.clone(),

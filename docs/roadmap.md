@@ -20,7 +20,7 @@ The release covers online versioning of regular files, sparse workspaces, CLI an
 
 ## Next reliability and performance work
 
-- Reduce cold ingestion and checkout round trips. Compare against a repository with a high fraction of unique blobs, on a slower network, and with very wide directories.
+- Reduce cold ingestion and checkout round trips further, for example by sending many files in one request. Compare against a repository with a high fraction of unique blobs, on a slower network, and with very wide directories.
 - Test behavior under disk exhaustion, long-lived deployments and large graphs. Measure high-percentile latency while another branch receives a large merge.
 - Measure scan costs for deep directory trees, long histories and the cost of full backups. Extend file modes and symlink support beyond local Unix repositories.
 - Add scoped quotas, rate limits, workspace expiration and early overlap notifications. Preserve history and provide an explicit grace period for recovery.

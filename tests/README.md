@@ -33,7 +33,7 @@ The full suite also runs the hybrid tests. Run one suite at a time with `python3
 | --- | --- |
 | `test_mode_parity.py` | Cross-mode merge decisions, resulting bytes and conflicts, including criss-cross histories |
 | `test_server_modes.py` | Raw mode tags, symlink validation across merges and rebuilds, file versus directory conflicts |
-| `test_hybrid.py` | Checkpoint provenance, retry, takeover, sparse recovery, multiple owners and rejected writes |
+| `test_hybrid.py` | Checkpoint provenance, retry, takeover, sparse recovery, multiple owners, rejected writes, and overlapping, deferred and failed file transfers |
 | `test_coordination.py` | Delegation, expiry, ownership, races, activity bounds and overlap semantics |
 | `test_replication.py` | Worker startup, stop and restart, revoked credentials, optional announcements and foreground saves during a blocked request |
 
